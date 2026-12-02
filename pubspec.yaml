@@ -2,7 +2,7 @@ name: sellulator
 description: "Sellulator - kalkulator biaya admin multi marketplace."
 publish_to: 'none'
 
-version: 1.1.1+2
+version: 1.1.2+2
 
 environment:
   sdk: ^3.12.2

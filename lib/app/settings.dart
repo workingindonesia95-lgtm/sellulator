@@ -7,7 +7,7 @@ import 'package:path/path.dart' as pth;
 import 'package:path_provider/path_provider.dart';
 
 /// Samakan dengan `version:` di pubspec.yaml setiap kali rilis.
-const String kAppVersion = '1.1.1+2';
+const String kAppVersion = '1.1.2+2';
 const String kAppBuild = '1';
 
 /// Alamat file JSON update (kosong = belum diatur, bisa diisi dari menu
