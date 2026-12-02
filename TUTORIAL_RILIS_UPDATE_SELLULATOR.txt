@@ -1,0 +1,382 @@
+=====================================================================
+ TUTORIAL LENGKAP: MERILIS UPDATE APLIKASI SELLULATOR
+ (dengan tanda tangan digital Ed25519)
+=====================================================================
+
+Repo        : https://github.com/workingindonesia95-lgtm/sellulator
+Folder      : C:\Users\alfadev\Documents\projek\sellulator
+Nama zip    : sellulator-windows.zip   (harus persis begini)
+Kunci privat: C:\Users\alfadev\sellulator-keys\sellulator_signing.key
+Alur        : Aplikasi -> Google Apps Script -> GitHub Releases
+              (zip + file tanda tangan .sig)
+
+---------------------------------------------------------------------
+ A. CARA KERJA SINGKAT
+---------------------------------------------------------------------
+1. Kamu push "tag" versi (mis. v1.0.5) ke GitHub.
+2. GitHub Actions otomatis membangun aplikasi Windows dan membuat
+   Release berisi sellulator-windows.zip.
+3. KAMU unduh zip itu, tandatangani di PC kamu dengan kunci privat,
+   lalu unggah file tanda tangan (.sig) ke Release yang sama.
+4. Apps Script membaca Release terbaru dan memberikannya ke aplikasi
+   sebagai JSON (di-cache 10 menit).
+5. Saat aplikasi dibuka, ia bertanya ke Apps Script. Bila ada versi
+   lebih baru, muncul dialog "Pembaruan tersedia".
+6. Pengguna klik "Perbarui sekarang". Aplikasi:
+   - mengunduh zip (hanya dari repo sellulator di GitHub),
+   - mencocokkan SHA-256,
+   - memeriksa tanda tangan dengan kunci publik yang tertanam,
+   - memeriksa isi zip (tolak path berbahaya),
+   - menutup diri, mengganti file, lalu terbuka lagi.
+   Bila salah satu pemeriksaan gagal, update DIBATALKAN.
+
+Kenapa ada tanda tangan: kalau akun GitHub atau Google kamu bobol,
+penyerang tetap tidak bisa membuat .sig yang sah tanpa kunci privat
+di PC kamu, jadi aplikasi menolak zip buatan mereka.
+
+---------------------------------------------------------------------
+ B. SETUP SATU KALI (CEKLIS)
+---------------------------------------------------------------------
+[ ] Repo GitHub publik: workingindonesia95-lgtm/sellulator
+[ ] File .github/workflows/release.yml ada di repo (versi yang sudah
+    dikunci ke commit SHA, flutter-version '3.44.9')
+[ ] Settings > Actions > General > Workflow permissions =
+    "Read and write permissions"
+[ ] Apps Script terpasang (Code.gs versi dikeraskan),
+    REPO = 'workingindonesia95-lgtm/sellulator'
+[ ] Deploy sebagai Web app (Execute as: Me, Access: Anyone)
+[ ] kUpdateEndpoint di lib\app\update.dart berisi URL berakhiran /exec
+[ ] Paket tanda tangan terpasang:  flutter pub add cryptography
+[ ] Folder "tool" di proyek berisi keygen.dart dan sign.dart
+[ ] Kunci dibuat (dart run tool/keygen.dart) dan KUNCI PUBLIK sudah
+    ditempel di update.dart pada _kSigningPublicKey
+[ ] File kunci privat SUDAH DICADANGKAN di flashdisk/tempat aman
+[ ] 2FA (lebih baik passkey) aktif di akun GitHub dan akun Google
+    pemilik Apps Script
+
+---------------------------------------------------------------------
+ C. MERILIS VERSI BARU (LANGKAH TIAP UPDATE)
+---------------------------------------------------------------------
+Contoh: dari 1.0.4 menjadi 1.0.5. Ganti angka sesuai versi kamu.
+
+LANGKAH 1 - Kerjakan perubahan kode dan tes di komputer
+    cd C:\Users\alfadev\Documents\projek\sellulator
+    flutter run -d windows
+
+LANGKAH 2 - Naikkan nomor versi di DUA tempat (harus sama)
+    a) pubspec.yaml
+         version: 1.0.5+6
+       (angka setelah tanda + bebas, naikkan 1 tiap rilis)
+    b) lib\app\settings.dart  (tempat kAppVersion berada)
+         const kAppVersion = '1.0.5';
+
+    PENTING: workflow TIDAK menulis kAppVersion otomatis. Kalau lupa
+    dinaikkan, aplikasi baru mengira dirinya versi lama dan akan
+    menawarkan update berulang-ulang.
+
+    Aturan penomoran (wajib format X.Y.Z, angka saja):
+      1.0.4 -> 1.0.5   perbaikan kecil / bug
+      1.0.4 -> 1.1.0   fitur baru
+      1.0.4 -> 2.0.0   perubahan besar
+    Jangan pakai akhiran seperti 1.0.5-beta. Apps Script menolaknya.
+
+LANGKAH 3 - Commit dan push kode
+    git add .
+    git commit -m "rilis 1.0.5"
+    git push
+
+LANGKAH 4 - Buat tag dan push tag (ini memicu build otomatis)
+    git tag v1.0.5
+    git push --tags
+
+    Tag HARUS diawali huruf v dan angkanya sama dengan kAppVersion.
+
+LANGKAH 5 - Tunggu build selesai (sekitar 5-10 menit)
+    Buka: https://github.com/workingindonesia95-lgtm/sellulator/actions
+    Tunggu workflow "Release Windows" bercentang hijau.
+
+LANGKAH 6 - Unduh zip dari Release
+    Buka tab Releases > v1.0.5. Unduh sellulator-windows.zip ke
+    folder yang mudah, mis. C:\Users\alfadev\Downloads.
+    Sebelum lanjut, pastikan Release ini memang hasil build dari
+    commit kamu sendiri (lihat workflow hijau di langkah 5).
+    Menandatangani berarti kamu menyetujui isi zip itu.
+
+    HATI-HATI nama file: kalau browser mengubahnya menjadi
+    "sellulator-windows (1).zip", ganti nama dulu menjadi
+    sellulator-windows.zip sebelum langkah 7.
+
+LANGKAH 7 - Tandatangani zip (di PC kamu, dari folder proyek)
+    cd C:\Users\alfadev\Documents\projek\sellulator
+    dart run tool/sign.dart "C:\Users\alfadev\Downloads\sellulator-windows.zip" 1.0.5
+
+    Versi di akhir perintah HARUS sama dengan tag (tanpa huruf v
+    juga boleh). Hasilnya file di folder yang sama dengan zip:
+      sellulator-windows.zip.sig
+    Layar menampilkan SHA-256 dan kunci publik. Kunci publik itu
+    harus sama dengan yang ada di update.dart.
+
+LANGKAH 8 - Unggah file .sig ke Release
+    Buka Releases > v1.0.5 > ikon pensil (Edit).
+    Seret file sellulator-windows.zip.sig ke kotak lampiran.
+    Nama file di Release HARUS persis: sellulator-windows.zip.sig
+    (Opsional) ganti isi deskripsi dengan ringkasan perubahan, mis.
+    "Perbaikan perhitungan biaya admin". Teks ini tampil di dialog
+    update pengguna (maksimal 1500 karakter terbaca).
+    Klik Update release.
+
+    Lakukan langkah 6-8 dengan cepat. Selama .sig belum ada,
+    pengguna yang menekan "Perbarui" hanya melihat pesan bahwa
+    tanda tangan belum tersedia (aman, tidak terpasang apa-apa).
+
+LANGKAH 9 - Segarkan cache Apps Script
+    Buka script.google.com > proyek update > pilih fungsi clearCache
+    > Run. Tanpa ini, pengguna melihat update paling lama 10 menit
+    kemudian.
+
+LANGKAH 10 - Cek hasilnya
+    a) Di Apps Script jalankan fungsi test. Log harus menampilkan
+       "version": "1.0.5", url berawalan
+       https://github.com/workingindonesia95-lgtm/sellulator/releases/download/
+       dan sha256 (64 karakter).
+    b) Buka aplikasi versi lama: dialog "Pembaruan tersedia" muncul.
+
+---------------------------------------------------------------------
+ D. DAFTAR PERINTAH SINGKAT (SALIN-TEMPEL)
+---------------------------------------------------------------------
+    git add .
+    git commit -m "rilis X.Y.Z"
+    git push
+    git tag vX.Y.Z
+    git push --tags
+    (tunggu Actions hijau, unduh zip dari Release)
+    dart run tool/sign.dart "C:\path\sellulator-windows.zip" X.Y.Z
+    (unggah sellulator-windows.zip.sig ke Release, lalu clearCache)
+
+---------------------------------------------------------------------
+ E. RILIS PERTAMA DENGAN TANDA TANGAN + TES ALUR (SEKALI SAJA)
+---------------------------------------------------------------------
+Versi pertama yang membawa fitur tanda tangan akan diterima pengguna
+lama lewat jalur lama (tanpa verifikasi). Mulai update SESUDAH itu,
+semuanya diverifikasi. Tetap tandatangani rilis pertama itu.
+
+Tes lengkap:
+1. Rilis versi pertama bertanda tangan (mis. 1.0.5) mengikuti bagian C.
+2. Unduh zip-nya, ekstrak ke folder biasa, mis. C:\Sellulator
+   (JANGAN di Program Files). Jalankan sellulator.exe / exe aplikasi.
+3. Rilis satu versi lagi (mis. 1.0.6) mengikuti bagian C lengkap
+   dengan tanda tangan.
+4. Buka aplikasi 1.0.5 tadi. Dialog update harus muncul.
+5. Klik "Perbarui sekarang". Aplikasi menutup sebentar lalu terbuka
+   kembali. Cek versi di menu Pengaturan: harus 1.0.6.
+Bila berhasil, alur tanda tangan terbukti jalan.
+
+---------------------------------------------------------------------
+ F. FITUR TAMBAHAN
+---------------------------------------------------------------------
+WAJIB UPDATE (versi lama tidak bisa menutup dialog):
+    Apps Script > Project Settings (ikon roda gigi) > Script
+    properties > Add property: MIN_VERSION = 1.0.5
+    Semua aplikasi di bawah versi itu dipaksa update.
+    Isi harus format X.Y.Z lengkap (mis. 1.0.5, BUKAN 1.0), kalau
+    tidak, update gagal untuk semua pengguna.
+    Hapus properti itu untuk mencabut kewajiban.
+
+MENGHINDARI BATAS (RATE-LIMIT) GITHUB:
+    Bila test di Apps Script kadang error 403: buat token GitHub
+    fine-grained, read-only, tanpa izin tambahan, hanya untuk repo
+    sellulator. Tambahkan Script property GITHUB_TOKEN = (isi token).
+    Token hanya boleh ada di Script properties.
+
+MENARIK RILIS BERMASALAH:
+    Di GitHub: buka Release yang bermasalah > Edit > centang
+    "Set as a pre-release" (atau hapus Release-nya). Endpoint lalu
+    memakai Release non-pre-release sebelumnya. Jalankan clearCache.
+    Catatan: pengguna yang SUDAH memperbarui tidak otomatis kembali.
+    Perbaiki masalahnya lalu rilis versi yang LEBIH BESAR
+    (mis. 1.0.6) lengkap dengan tanda tangan.
+
+MENGUBAH KODE APPS SCRIPT:
+    Setelah mengedit Code.gs, wajib Deploy > Manage deployments >
+    ikon pensil > Version: "New version" > Deploy.
+    URL /exec tetap sama. Lalu jalankan clearCache.
+
+---------------------------------------------------------------------
+ G. KUNCI TANDA TANGAN: HILANG ATAU BOCOR
+---------------------------------------------------------------------
+Kunci publik tertanam di dalam aplikasi pengguna, jadi kunci tidak
+bisa diganti begitu saja.
+
+KUNCI HILANG (dan tidak ada cadangan):
+    Aplikasi lama menolak zip yang ditandatangani kunci baru. Pengguna
+    harus memasang ulang aplikasi secara manual dari zip. Karena itu
+    CADANGKAN file kunci privat.
+
+GANTI KUNCI SECARA TERENCANA (kunci masih ada, mis. curiga bocor):
+    1. Pindahkan kunci lama ke tempat lain (JANGAN dihapus dulu), lalu
+       jalankan:  dart run tool/keygen.dart
+       (keygen menolak berjalan bila file kunci masih di folder
+       sellulator-keys, jadi pindahkan dulu file lama itu.)
+    2. Rilis versi N yang berisi kunci publik BARU di update.dart,
+       tetapi tandatangani rilis N itu dengan kunci LAMA (kembalikan
+       file kunci lama ke sellulator-keys saat menandatangani).
+    3. Setelah pengguna sudah memperbarui ke versi N, rilis
+       selanjutnya baru ditandatangani dengan kunci baru.
+
+---------------------------------------------------------------------
+ H. PEMECAHAN MASALAH
+---------------------------------------------------------------------
+-- Pesan dari Apps Script (lihat lewat fungsi test) --
+
+["GitHub membalas 404"]
+  - Belum ada Release, repo privat, atau REPO salah.
+  - REPO harus berformat  pemilik/nama-repo  (tanpa https:// dan .git).
+
+["GitHub membalas 403"]
+  - Kena batas permintaan. Tambahkan GITHUB_TOKEN (bagian F).
+
+["File zip tidak ada di rilis ..."]
+  - Nama zip di Release harus persis sellulator-windows.zip.
+    Cek nama di release.yml dan ASSET_REGEX di Code.gs.
+
+["Rilis tanpa checksum SHA-256"]
+  - GitHub belum/tidak memberi checksum pada file itu. Hapus tag dan
+    Release, buat ulang tag (lihat "Mengulang tag") supaya zip
+    diunggah ulang oleh workflow.
+
+["Format versi tidak valid"]
+  - Tag harus vX.Y.Z (angka saja). Jangan pakai v1.0.5-beta atau v1.0.
+
+["Rilis bukan rilis final"]
+  - Release masih draft atau ditandai pre-release.
+
+["URL unduhan tidak sesuai repo"]
+  - REPO di Code.gs berbeda dengan repo tempat Release dibuat.
+
+-- Pesan di dialog aplikasi --
+
+["Tanda tangan rilis belum tersedia (404)"]
+  - File .sig belum diunggah, atau namanya salah. Harus persis
+    sellulator-windows.zip.sig di Release yang sama. Unggah lalu
+    coba lagi.
+
+["Tanda tangan tidak sah. Pembaruan dibatalkan."]
+  - Versi di perintah sign.dart tidak sama dengan tag.
+  - Zip di Release diganti/dibangun ulang SETELAH ditandatangani.
+    Unduh zip terbaru dari Release dan tandatangani ulang.
+  - Kunci publik di update.dart tidak cocok dengan kunci privat yang
+    dipakai. Bandingkan dengan keluaran sign.dart.
+  - File .sig rusak atau terpotong. Hasilkan ulang dan unggah ulang.
+
+["Kunci publik tanda tangan belum diisi di update.dart"]
+  - _kSigningPublicKey masih berisi teks GANTI_.... Isi dengan kunci
+    publik dari keygen, lalu rilis ulang.
+
+["File rusak: checksum SHA-256 tidak cocok"]
+  - Unduhan terganggu, atau cache Apps Script masih menyimpan data
+    rilis lama. Jalankan clearCache, tunggu sebentar, coba lagi.
+
+["URL pembaruan tidak dipercaya"]
+  - URL dari server tidak berawalan repo sellulator. Periksa REPO di
+    Code.gs dan pastikan akun/Apps Script kamu tidak dibobol.
+
+["Zip pembaruan berisi path tidak aman"]
+  - Isi zip mencurigakan. JANGAN dilanjutkan. Periksa akun GitHub dan
+    Release, ganti password, dan periksa apakah zip itu memang
+    buatan kamu.
+
+-- Dialog update tidak muncul --
+  - Tunggu 10 menit atau jalankan clearCache di Apps Script.
+  - Pastikan versi Release LEBIH BESAR dari kAppVersion di aplikasi.
+  - Pastikan komputer terhubung internet.
+  - Pastikan kUpdateEndpoint benar dan Web app diakses "Anyone".
+  - Jalankan fungsi test di Apps Script. Error di sisi server
+    terlihat di log. (Saat aplikasi dibuka, error pengecekan memang
+    sengaja disembunyikan, jadi dialog tidak muncul tanpa pesan.)
+
+-- Setelah klik Perbarui, aplikasi menutup tapi tidak terbuka lagi --
+  - Folder aplikasi kemungkinan tidak bisa ditulis (mis. Program
+    Files). Pindahkan ke folder biasa seperti C:\Sellulator.
+  - Antivirus bisa menahan file. Tambahkan pengecualian untuk folder
+    aplikasi.
+  - Lihat file sisa di folder sementara Windows:
+      %TEMP%\sellulator_update\
+    (apply_update.bat dan folder "extracted"). Salin isi folder
+    "extracted" manual ke folder aplikasi sebagai pemulihan darurat.
+
+-- Git --
+[git push: "Permission denied to akun-lain" (403)]
+  - Login Git tersimpan untuk akun yang salah. Jalankan:
+      cmdkey /delete:git:https://github.com
+    lalu push ulang dan login dengan akun workingindonesia95-lgtm.
+
+[git push: "rejected / fetch first"]
+  - Ada perubahan di GitHub yang belum ada di PC. Jalankan:
+      git pull --rebase
+    lalu push ulang. (Jangan pakai --force kecuali yakin.)
+
+-- GitHub Actions --
+[Langkah "flutter pub get" gagal soal versi Dart/Flutter]
+  - Sesuaikan flutter-version di release.yml dengan hasil
+    flutter --version di PC kamu (sekarang '3.44.9'). Setiap kali
+    kamu upgrade Flutter di PC, ubah angka itu juga.
+
+[Gagal saat membuat Release (error 403)]
+  - Settings > Actions > General > Workflow permissions >
+    "Read and write permissions" > Save, lalu jalankan ulang workflow
+    atau ulangi tag (lihat di bawah).
+
+[Workflow tidak jalan setelah push tag]
+  - Pastikan tag diawali v (v1.0.5) dan sudah di-push:
+      git push --tags
+
+[Mengulang tag yang gagal build]
+    git tag -d v1.0.5
+    git push origin :refs/tags/v1.0.5
+    (hapus juga Release v1.0.5 di GitHub bila sudah terbentuk,
+     perbaiki masalahnya, commit, push, lalu)
+    git tag v1.0.5
+    git push --tags
+    Zip hasil build baru berbeda dari yang lama, jadi WAJIB
+    tandatangani ulang (langkah 6-9 bagian C).
+
+-- sign.dart --
+["Kunci privat tidak ditemukan"]
+  - File harus ada di C:\Users\alfadev\sellulator-keys\
+    sellulator_signing.key. Pulihkan dari cadangan.
+
+["File tidak ditemukan"]
+  - Periksa path zip. Beri tanda kutip bila ada spasi.
+
+["Format versi harus X.Y.Z"]
+  - Tulis versi seperti 1.0.5.
+
+---------------------------------------------------------------------
+ I. CATATAN PENTING
+---------------------------------------------------------------------
+- Selalu samakan nomor versi: pubspec.yaml, kAppVersion, tag (vX.Y.Z),
+  dan angka versi pada perintah sign.dart.
+- JANGAN mengubah isi zip setelah ditandatangani. Satu byte berubah =
+  tanda tangan tidak sah.
+- JANGAN menaruh kunci privat di folder proyek, GitHub, Google Drive
+  publik, atau mengirimnya lewat chat/email. Cadangkan di flashdisk.
+- Jaga PC kamu dari malware. Siapa pun yang memegang file kunci privat
+  bisa menandatangani update palsu.
+- Jangan menghapus Release terakhir tanpa pengganti: aplikasi tidak
+  akan menemukan update dan Apps Script menampilkan error 404.
+- Jangan menyebarkan token GitHub atau memasukkannya ke kode aplikasi.
+  Token hanya boleh di Script properties Apps Script.
+- Aplikasi hanya mau mengunduh dari alamat:
+  https://github.com/workingindonesia95-lgtm/sellulator/releases/download/
+  Bila nama akun atau repo diganti, ubah juga di update.dart
+  (_kAllowedPrefix) dan Code.gs (REPO), lalu rilis ulang.
+- Repo publik berarti kode di dalamnya bisa dilihat siapa saja. Jangan
+  menyimpan kunci rahasia di repo (folder "tool" aman, isinya hanya
+  skrip; kunci privat ada di luar proyek).
+- Versi action di release.yml dikunci ke commit SHA agar tidak berubah
+  diam-diam. Memperbaruinya sesekali boleh, pilih rilis yang sudah
+  berumur lebih dari 2 minggu dan tes dengan satu rilis percobaan.
+- Tanda tangan digital melindungi jalur update. Aplikasi Flutter di
+  Windows tetap bisa dibongkar (reverse engineering), jadi jangan
+  menaruh rahasia penting di dalam kode aplikasi.
+=====================================================================

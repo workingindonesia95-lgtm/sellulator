@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart'
+    show Ed25519, KeyPairType, Signature, SimplePublicKey;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
@@ -14,6 +16,27 @@ import 'settings.dart' show kAppVersion;
 /// Isi dengan URL Web App Apps Script (berakhiran /exec).
 const kUpdateEndpoint =
     'https://script.google.com/macros/s/AKfycbxB1rWAu5MogHsgsfRBuoY28h-iWlAuxe_JsSye01kgjczshoboovjCF10BZRqYpdHJ/exec';
+
+/// Kunci PUBLIK Ed25519 (base64) hasil `dart run tool/keygen.dart`.
+/// Ganti teks di bawah dengan kunci publik yang dicetak keygen.
+const _kSigningPublicKey = 'dniuJOQNmIWR7WIzddOfdLkxV+qtjhP0LSNLaS+NwjM=';
+
+/// Satu-satunya awalan URL unduhan yang dipercaya.
+const _kAllowedPrefix =
+    'https://github.com/workingindonesia95-lgtm/sellulator/releases/download/';
+
+final _versionRe = RegExp(r'^\d+\.\d+\.\d+$');
+final _sha256Re = RegExp(r'^[0-9a-f]{64}$');
+
+void _assertTrustedUrl(String url) {
+  final u = Uri.tryParse(url);
+  if (u == null ||
+      u.scheme != 'https' ||
+      u.host != 'github.com' ||
+      !url.startsWith(_kAllowedPrefix)) {
+    throw Exception('URL pembaruan tidak dipercaya.');
+  }
+}
 
 class UpdateInfo {
   UpdateInfo({
@@ -28,18 +51,33 @@ class UpdateInfo {
   final String version;
   final String url;
   final int size;
-  final String? sha256;
+  final String sha256;
   final String notes;
   final String minVersion;
 
-  factory UpdateInfo.fromJson(Map<String, dynamic> j) => UpdateInfo(
-    version: j['version'] as String,
-    url: j['url'] as String,
-    size: (j['size'] as num?)?.toInt() ?? 0,
-    sha256: j['sha256'] as String?,
-    notes: (j['notes'] as String?) ?? '',
-    minVersion: (j['minVersion'] as String?) ?? '0.0.0',
-  );
+  factory UpdateInfo.fromJson(Map<String, dynamic> j) {
+    final version = j['version'] as String;
+    final minVersion = (j['minVersion'] as String?) ?? '0.0.0';
+    final hash = ((j['sha256'] as String?) ?? '').toLowerCase();
+    final url = j['url'] as String;
+
+    if (!_versionRe.hasMatch(version) || !_versionRe.hasMatch(minVersion)) {
+      throw Exception('Format versi dari server tidak valid.');
+    }
+    if (!_sha256Re.hasMatch(hash)) {
+      throw Exception('Pembaruan ditolak: checksum tidak tersedia.');
+    }
+    _assertTrustedUrl(url);
+
+    return UpdateInfo(
+      version: version,
+      url: url,
+      size: (j['size'] as num?)?.toInt() ?? 0,
+      sha256: hash,
+      notes: (j['notes'] as String?) ?? '',
+      minVersion: minVersion,
+    );
+  }
 }
 
 /// Bandingkan "1.2.3" vs "1.10.0". Hasil >0 bila [a] lebih baru dari [b].
@@ -78,11 +116,53 @@ class Updater {
     return UpdateInfo.fromJson(j);
   }
 
-  /// Unduh zip ke folder sementara, lalu cocokkan SHA-256 bila tersedia.
+  /// Periksa tanda tangan Ed25519 atas (versi + hash zip). Tanda tangan
+  /// diunduh dari  <url zip>.sig  di Release yang sama.
+  static Future<void> _verifySignature(UpdateInfo info, String hashHex) async {
+    if (_kSigningPublicKey.startsWith('GANTI')) {
+      throw Exception('Kunci publik tanda tangan belum diisi di update.dart.');
+    }
+
+    final sigUrl = '${info.url}.sig';
+    _assertTrustedUrl(sigUrl);
+    final r = await http
+        .get(Uri.parse(sigUrl))
+        .timeout(const Duration(seconds: 15));
+    if (r.statusCode != 200) {
+      throw Exception(
+        'Tanda tangan rilis belum tersedia (${r.statusCode}). '
+        'Coba lagi beberapa menit lagi.',
+      );
+    }
+
+    final sigBytes = base64Decode(utf8.decode(r.bodyBytes).trim());
+    if (sigBytes.length != 64) {
+      throw Exception('Format tanda tangan tidak valid.');
+    }
+
+    final message = utf8.encode('sellulator-update\n${info.version}\n$hashHex');
+    final ok = await Ed25519().verify(
+      message,
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(
+          base64Decode(_kSigningPublicKey),
+          type: KeyPairType.ed25519,
+        ),
+      ),
+    );
+    if (!ok) {
+      throw Exception('Tanda tangan tidak sah. Pembaruan dibatalkan.');
+    }
+  }
+
+  /// Unduh zip ke folder sementara, cocokkan SHA-256 dan tanda tangan (wajib).
   static Future<File> download(
     UpdateInfo info,
     void Function(double) onProgress,
   ) async {
+    _assertTrustedUrl(info.url);
+
     final tmp = await getTemporaryDirectory();
     final work = Directory(p.join(tmp.path, 'sellulator_update'));
     if (await work.exists()) await work.delete(recursive: true);
@@ -108,18 +188,40 @@ class Updater {
       client.close();
     }
 
-    if (info.sha256 != null && info.sha256!.isNotEmpty) {
-      final digest = await sha256.bind(file.openRead()).first;
-      if (digest.toString() != info.sha256!.toLowerCase()) {
-        throw Exception('File rusak: checksum SHA-256 tidak cocok.');
-      }
+    final digest = await sha256.bind(file.openRead()).first;
+    final hashHex = digest.toString();
+    if (hashHex != info.sha256) {
+      await file.delete();
+      throw Exception('File rusak: checksum SHA-256 tidak cocok.');
+    }
+
+    try {
+      await _verifySignature(info, hashHex);
+    } catch (_) {
+      await file.delete();
+      rethrow;
     }
     return file;
+  }
+
+  /// Tolak zip yang berisi path berbahaya (zip-slip).
+  static Future<void> _assertSafeZip(File zip) async {
+    final archive = ZipDecoder().decodeBytes(await zip.readAsBytes());
+    for (final f in archive.files) {
+      final n = f.name.replaceAll('\\', '/');
+      final bad = n.startsWith('/') ||
+          n == '..' ||
+          n.contains('../') ||
+          RegExp(r'^[A-Za-z]:').hasMatch(n);
+      if (bad) throw Exception('Zip pembaruan berisi path tidak aman.');
+    }
   }
 
   /// Ekstrak zip, lalu jalankan skrip .bat yang menunggu app tertutup,
   /// menimpa file di folder instalasi, dan membuka app lagi. Lalu app keluar.
   static Future<void> installAndRestart(File zip) async {
+    await _assertSafeZip(zip);
+
     final out = Directory(p.join(zip.parent.path, 'extracted'));
     if (await out.exists()) await out.delete(recursive: true);
     await extractFileToDisk(zip.path, out.path);

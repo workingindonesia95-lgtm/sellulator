@@ -11,11 +11,16 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
-      - uses: subosito/flutter-action@v2
+      # subosito/flutter-action v2.23.0
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           channel: stable
+          flutter-version: '3.44.9'
 
       - run: flutter pub get
       - run: flutter build windows --release
@@ -24,7 +29,8 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath sellulator-windows.zip
 
-      - uses: softprops/action-gh-release@v2
+      # softprops/action-gh-release v2.6.2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           files: sellulator-windows.zip
           generate_release_notes: true

@@ -2,7 +2,7 @@
 // dari data biaya admin per kategori. Dibuka dari menu Shopee di dashboard.
 //
 // Alur biaya (sesuai urutan di UI):
-//   1. Admin toko (Non-Star/Star/Star+ atau Mall) + kategori produk + biaya proses
+//   1. Admin toko (Non-Star, Star/Star+ [tarif sama, hanya label], atau Mall) + kategori produk + biaya proses
 //      pesanan (tab "biaya wajib")                                   → WAJIB, selalu aktif
 //   2. Gratis Ongkir XTRA (on/off, ukuran biasa/khusus)             → ikut kategori poin 1
 //   3. Promo Iklan (on/off) → bila aktif MENGGANTIKAN poin 2, tarif sesuai
@@ -11,7 +11,7 @@
 //   5. Pajak (PPh 22)
 //
 // Sumber data: file STATIS yang tertanam di aplikasi (tanpa internet / Google):
-//   assets/kalkulator/biaya_admin.xlsx  — 6 TAB terpisah
+//   assets/kalkulator/admin_shopee.xlsx  — 6 TAB terpisah
 //   star/star+ · Mall · biaya gratis ongkir · promo iklan · progam opsional · pajak
 // Untuk memperbarui tarif: ganti file xlsx tersebut, naikkan versi di pubspec.yaml,
 // lalu build ulang. Kolom dibaca berdasarkan NAMA HEADER (bukan urutan kolom).
@@ -29,14 +29,19 @@ import 'package:flutter/cupertino.dart'
         CupertinoAlertDialog,
         CupertinoDialogAction,
         CupertinoIcons,
+        CupertinoSlider,
         showCupertinoDialog;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show FilteringTextInputFormatter, rootBundle;
+import 'rp_input.dart';
 import 'package:path/path.dart' as pth;
 import 'package:path_provider/path_provider.dart';
 import 'package:xml/xml.dart';
 
+import '../app/nav.dart' show appNavKey, titleBarExtra;
+import '../widgets/title_back_button.dart'
+    show TitleBackSlot, titleBackDesktop;
 import '../app/palette.dart'
     show
         accent,
@@ -50,6 +55,13 @@ import '../app/palette.dart'
         isDark,
         syncPalette;
 import '../widgets/ads_roas_panel.dart' show AdsRoasPanel;
+import '../widgets/alat_menu.dart' show AlatMenuButton;
+import 'compare_brand.dart';
+import 'coret_saran.dart' show saranCoretKategori;
+import 'harga_coret.dart';
+import 'info_biaya.dart';
+import 'massal_engine.dart';
+import 'product_log.dart';
 
 // ============================================================================
 // FORMAT ANGKA
@@ -133,6 +145,7 @@ class FeeCategory {
     this.group = '',
     this.starStatus = '',
     this.mallStatus = '',
+    this.preOrderKecuali = false,
   }) : lname = name.toLowerCase(),
        lgroup = group.toLowerCase();
 
@@ -152,6 +165,10 @@ class FeeCategory {
   final FeeRate? goBiasa; // Gratis Ongkir, ukuran biasa
   final FeeRate? goKhusus; // Gratis Ongkir, ukuran khusus
   final String code; // "ID kat" (A–H) di tab ongkir → baris tarif Promo Iklan
+
+  /// true = jenis produk ini dikecualikan dari biaya pre-order (tab "pre-order"):
+  /// walau seller mengaktifkan pre-order, tarifnya tidak dipotong.
+  final bool preOrderKecuali;
 
   /// Kunci untuk mengingat kategori yang dipilih per produk.
   String get key => '$group|$name|$admin|$kode|$code';
@@ -223,7 +240,7 @@ class OptionalFees {
 }
 
 /// Biaya tambahan buatan sendiri.
-/// [seller] = false → biaya platform (masuk "Biaya Layanan").
+/// [seller] = false → biaya platform (masuk "Biaya Promosi").
 /// [seller] = true  → biaya seller: voucher / subsidi (mengurangi harga jual).
 /// [pct] = true → persen dari harga (+ batas maksimal [cap]); false → Rupiah tetap.
 class CustomFee {
@@ -535,7 +552,7 @@ class FeeDb extends ChangeNotifier {
   static final FeeDb instance = FeeDb._();
 
   /// File data biaya admin yang tertanam di aplikasi (daftar di pubspec.yaml).
-  static const assetPath = 'assets/kalkulator/biaya_admin.xlsx';
+  static const assetPath = 'assets/kalkulator/admin_shopee.xlsx';
 
   List<FeeCategory> categories = const [];
   Map<String, PromoRates> promo = const {};
@@ -711,6 +728,7 @@ class FeeDb extends ChangeNotifier {
     final promoRows = tab((n) => n.contains('iklan'));
     final optRows = tab((n) => n.contains('opsi'));
     final taxRows = tab((n) => n.contains('pajak'));
+    final poRows = tab((n) => n.contains('preorder'));
 
     if (starRows == null) {
       throw FormatException(
@@ -832,6 +850,38 @@ class FeeDb extends ChangeNotifier {
       if (name.isEmpty || admin == null) continue;
       starData.add((name, _cell(r, sKode), admin, grp, _cell(r, _kStarStatusCol)));
     }
+    // ----- tab pre-order : jenis produk yang dikecualikan dari biaya pre-order -----
+    // Format: A = KATEGORI, B = SUB-KATEGORI, C = JENIS PRODUK (sel kosong = ikut baris
+    // di atasnya). Dicocokkan persis dengan KATEGORI › SUB + JENIS PRODUK di tab star.
+    // Bila baris tidak ketemu persis (mis. nama sub-kategori beda, atau satu baris berisi
+    // beberapa jenis seperti "Cangkir, Mug, dan Gelas"), dicocokkan per jenis dalam
+    // kategori yang sama.
+    final poExact = <String>{};
+    final poLoose = <String>{};
+    final starKeys = <String>{
+      for (final d in starData) '${_n(d.$4)}|${_n(d.$1)}',
+    };
+    final pot = _findTable(poRows, (h) => h.contains('jenis'));
+    if (pot != null) {
+      final pName = pot.col((h) => h.contains('jenis'));
+      final pKat = pot.col((h) => h == 'kategori');
+      final pSub = pot.col((h) => h == 'subkategori');
+      final poFill = _Fill();
+      for (final r in pot.body) {
+        final grp = poFill.step(r, pKat, pSub);
+        final jenis = _cell(r, pName);
+        if (jenis.isEmpty) continue;
+        final exact = '${_n(grp)}|${_n(jenis)}';
+        if (starKeys.contains(exact)) {
+          poExact.add(exact);
+        } else {
+          for (final part in jenis.split(RegExp(r',|\bdan\b'))) {
+            if (_n(part).isNotEmpty) poLoose.add('${_n(poFill.kat)}|${_n(part)}');
+          }
+        }
+      }
+    }
+
     final nameSeen = <String, int>{};
     final ncSeen = <String, int>{};
     final ngSeen = <String, int>{};
@@ -872,6 +922,9 @@ class FeeDb extends ChangeNotifier {
           group: group,
           starStatus: starStatus,
           mallStatus: m?.status ?? '',
+          preOrderKecuali:
+              poExact.contains('${_n(group)}|$nn') ||
+              poLoose.contains('${_n(group.split(' › ').first)}|$nn'),
         ),
       );
     }
@@ -1087,11 +1140,39 @@ const String _gLayanan = 'Biaya Layanan';
 const String _gPajak = 'Pajak';
 
 /// Warna chip biaya: program/ongkir/iklan = oranye Shopee, pajak PPh = merah.
+/// Berat dari ketikan, hasil dalam gram: "500" / "500 gr" -> 500, "1,5 kg" / "1.5kg" -> 1500.
+/// Tanpa satuan dianggap gram. Sama dengan kolom Berat paket di Bundling.
+double? _gramKetik(String t) {
+  final s = t.trim().toLowerCase();
+  if (s.isEmpty) return null;
+  double? angka(String x) {
+    final v = x.replaceAll(RegExp(r'[^0-9,.\-]'), '');
+    if (v.isEmpty) return null;
+    return double.tryParse(v.replaceAll('.', '').replaceAll(',', '.'));
+  }
+
+  if (!RegExp(r'kg|kilo').hasMatch(s)) return angka(s);
+  final m = RegExp(r'[0-9][0-9.,]*').firstMatch(s)?.group(0);
+  if (m == null) return null;
+  // "1.500 kg" (titik ribuan) vs "1.5 kg" / "1,5 kg" (desimal)
+  final v = RegExp(r'^\d{1,3}(\.\d{3})+$').hasMatch(m) ? m.replaceAll('.', '') : m.replaceAll(',', '.');
+  final n = double.tryParse(v);
+  return n == null ? null : n * 1000;
+}
+
+/// Ukuran dalam cm: "50" / "50 cm" / "12,5" -> 50 / 50 / 12.5.
+double? _cmKetik(String t) => double.tryParse(t.replaceAll(RegExp(r'[^0-9,.]'), '').replaceAll(',', '.'));
+
 const Color _kShopeeOrange = Color(0xFFEE4D2D);
+const Color _kCatTone = _kShopeeOrange; // warna tunggal kartu & daftar kategori
 
 /// Biaya tambahan platform = oranye, biaya seller = biru (accent).
 const Color _kPlatformOrange = Color(0xFFFF9500);
 const Color _kPphRed = Color(0xFFC62828);
+
+/// Warna status toko mengikuti brand Shopee: Star = oranye, Mall = merah marun.
+const Color _kStarOrange = Color(0xFFEE4D2D);
+const Color _kMallMaroon = Color(0xFF8E1B2F);
 
 class FeeLine {
   FeeLine(
@@ -1102,6 +1183,7 @@ class FeeLine {
     this.tag,
     this.promo = false,
     this.rate,
+    this.kecuali = false,
   }) : amount = _rnd(amount);
   final FeeRate?
   rate; // tarif sumber (untuk detail di tooltip Rincian Penghasilan)
@@ -1112,6 +1194,9 @@ class FeeLine {
   final String group; // judul kelompok di kartu rincian
   // true: tarif baris ini berasal dari Promo Iklan (menggantikan tarif Gratis Ongkir).
   final bool promo;
+
+  /// true: program aktif tapi kategori dikecualikan, jadi tidak dipotong (nominal 0).
+  final bool kecuali;
 }
 
 /// Satu potongan di grafik "Struktur Harga Jual" (halaman Analisis Harga).
@@ -1128,6 +1213,7 @@ class _Cfg {
     required this.opts,
     required this.tenor,
     required this.pph,
+    this.star = false,
     this.platform = const [],
     this.seller = const [],
   });
@@ -1136,6 +1222,10 @@ class _Cfg {
   final FeeRate? procRate; // biaya proses pesanan
   final double affPct; // komisi affiliasi (% dari harga jual)
   final bool mall, khusus, goOn, promoOn, pph;
+
+  /// Kosmetik: true = Star / Star+, false = Non-Star. Tarifnya sama; hanya mengubah
+  /// label agar seller paham status tokonya. Diabaikan bila [mall].
+  final bool star;
   final Set<KalkOpt> opts;
   final int tenor;
 
@@ -1151,6 +1241,7 @@ class _Cfg {
     opts: opts,
     tenor: tenor,
     pph: pph,
+    star: star,
     platform: platform,
     seller: seller,
   );
@@ -1170,7 +1261,7 @@ List<FeeLine> _computeFees(double sell, _Cfg c) {
       FeeLine(
         c.mall
             ? 'Biaya admin Shopee Mall'
-            : 'Biaya admin Non-Star / Star / Star+',
+            : (c.star ? 'Biaya admin Star / Star+' : 'Biaya admin Non-Star'),
         sell * pct / 100,
         note: '${_fmtPct(pct)} dari harga produk',
         group: gAdmin,
@@ -1256,6 +1347,23 @@ List<FeeLine> _computeFees(double sell, _Cfg c) {
       c.opts.contains(KalkOpt.promoXtraPlus);
   for (final o in KalkOpt.values) {
     if (!c.opts.contains(o)) continue;
+    // Pre-order aktif tapi jenis produk termasuk pengecualian: tidak dipotong,
+    // tetap ditampilkan di rincian supaya jelas kenapa tidak terhitung.
+    if (o == KalkOpt.preOrder && (c.cat?.preOrderKecuali ?? false)) {
+      out.add(
+        FeeLine(
+          o.title,
+          0,
+          note:
+              'Kategori "${c.cat!.name}" dikecualikan dari biaya pre-order Shopee, '
+              'jadi biaya pre-order tidak dipotong walau pre-order diaktifkan.',
+          group: gOpt,
+          tag: 'Dikecualikan',
+          kecuali: true,
+        ),
+      );
+      continue;
+    }
     final r = db.opt.rate(o, tenor: c.tenor, reducedVideo: reduced);
     if (r != null) {
       var note = _noteOf(r, sell);
@@ -1276,7 +1384,7 @@ List<FeeLine> _computeFees(double sell, _Cfg c) {
     }
   }
 
-  // 4b. Biaya platform kustom (ikut "Biaya Layanan")
+  // 4b. Biaya platform kustom (ikut "Biaya Promosi")
   for (final f in c.platform) {
     final r = f.rate;
     out.add(
@@ -1284,7 +1392,7 @@ List<FeeLine> _computeFees(double sell, _Cfg c) {
         f.name,
         r.of(sell),
         note: _noteOf(r, sell),
-        group: gOpt,
+        group: gPromo,
         tag: _tagOf(r),
         rate: r,
       ),
@@ -1352,7 +1460,7 @@ double? _minSell(double modal, double extra, _Cfg c) {
   }
   if (net(hi) < 0) return null;
   var lo = 0.0;
-  for (var i = 0; i < 60; i++) {
+  for (var i = 0; i < 40; i++) {
     final mid = (lo + hi) / 2;
     if (net(mid) >= 0) {
       hi = mid;
@@ -1382,7 +1490,33 @@ double? _sellForMargin(double modal, double extra, _Cfg c, double marginPct) {
   }
   if (f(hi) < 0) return null;
   var lo = 0.0;
-  for (var i = 0; i < 60; i++) {
+  for (var i = 0; i < 40; i++) {
+    final mid = (lo + hi) / 2;
+    if (f(mid) >= 0) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return hi;
+}
+
+/// Harga jual terendah agar laba per pcs mencapai [targetRp] (Rupiah).
+/// null bila target tidak mungkin tercapai dengan biaya yang aktif.
+double? _sellForProfit(double modal, double extra, _Cfg c, double targetRp) {
+  double f(double sell) {
+    final p = max(sell - _sumFees(_sellerLines(sell, c)), 0.0);
+    return p - _sumFees(_computeFees(p, c)) - extra - modal - targetRp;
+  }
+
+  var hi = max(1000.0, (modal + extra + targetRp) * 2);
+  var guard = 0;
+  while (f(hi) < 0 && guard++ < 60) {
+    hi *= 2;
+  }
+  if (f(hi) < 0) return null;
+  var lo = 0.0;
+  for (var i = 0; i < 40; i++) {
     final mid = (lo + hi) / 2;
     if (f(mid) >= 0) {
       hi = mid;
@@ -1490,7 +1624,10 @@ class _PriceTier {
 // ============================================================================
 /// Halaman Kalkulator Shopee (layar lebar: input kiri, program, analisis iklan, hasil).
 class ShopeeCalculatorScreen extends StatefulWidget {
-  const ShopeeCalculatorScreen({super.key});
+  const ShopeeCalculatorScreen({super.key, this.embed});
+
+  /// Mode tertanam untuk layar Bandingkan (null = kalkulator biasa).
+  final CmpEmbed? embed;
 
   @override
   State<ShopeeCalculatorScreen> createState() =>
@@ -1506,19 +1643,44 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   /// Kategori yang terakhir dipakai (kunci kategori, terbaru di depan).
   final List<String> _recent = [];
 
-  final _modal = TextEditingController();
-  final _sell = TextEditingController();
-  final _extra = TextEditingController();
+  bool get _emb => widget.embed != null;
+
+  // Mode Bandingkan: modal, harga jual, biaya lain dan affiliasi dimiliki layar
+  // Bandingkan dan dipakai bersama semua brand.
+  late final TextEditingController _modal =
+      widget.embed?.modal ?? RpController();
+  late final TextEditingController _sell =
+      widget.embed?.sell ?? RpController();
+  late final TextEditingController _extra =
+      widget.embed?.extra ?? RpController();
   bool _sellAuto = true; // Auto: harga jual mengikuti tingkat saran [_autoTier]
-  String _autoTier = 'Tinggi'; // Impas | Tipis | Sedang | Tinggi
+  String _autoTier = 'Tinggi'; // Impas | Tipis | Sedang | Tinggi | Target
+  // v-TargetProfit: target profit bebas (bar geser + kotak nilai + popup pengaturan).
+  bool _tpPct = true; // satuan target: true = %, false = Rupiah
+  bool _tpMargin = false; // basis %: false = dari modal, true = margin dari harga jual
+  double _tpMaxPct = 500; // batas panjang slider (%), bebas diatur user
+  double _tpMaxRp = 100000; // batas panjang slider (Rp), bebas diatur user
+  final _tp = TextEditingController(text: '50'); // nilai target (boleh melebihi batas slider)
   Timer? _saveTimer;
-  final _aff = TextEditingController(); // affiliasi (%)
+  late final TextEditingController _aff =
+      widget.embed?.aff ?? TextEditingController(); // affiliasi (%)
   final _q = TextEditingController();
   final _qFocus = FocusNode();
+  final _produkNama = TextEditingController(); // nama produk untuk fitur Simpan
 
   FeeCategory? _cat;
+  final CoretState _coret = CoretState(); // harga coret (markup diskon)
   bool _mall = false;
+  bool _star = false; // kosmetik: Star / Star+ (tarif sama dengan Non-Star)
   bool _khusus = false;
+  // Berat + dimensi produk: menentukan ukuran Gratis Ongkir XTRA (Biasa / Khusus) otomatis.
+  // Biasa = berat < 5 kg, tiap sisi < 60 cm, volume < 20.000 cm³; selain itu Khusus.
+  final TextEditingController _berat = TextEditingController();
+  final TextEditingController _pjg = TextEditingController();
+  final TextEditingController _lbr = TextEditingController();
+  final TextEditingController _tgg = TextEditingController();
+  bool _ukuranLanjut = false;
+  bool _aturanUkuran = false; // aturan Biasa / Khusus: terbuka atau dilipat
   bool _goOn = false;
   bool _promoOn = false;
   bool _pph = false;
@@ -1527,6 +1689,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
 
   Map<String, dynamic> _prefs = {};
   bool _prefsLoaded = false;
+  bool _sugOpen = true; // kartu Saran Harga Jual: true = terbuka, false = disembunyikan
   List<CustomFee> _customs = [];
   bool _customSeller = false; // tab aktif: false = platform, true = seller
 
@@ -1541,25 +1704,220 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   void initState() {
     super.initState();
     _db.addListener(_onDb);
+    final emb = widget.embed;
+    if (emb != null) {
+      emb.hitungFn = _embedHasil;
+      emb.harga.addListener(_onHargaEmbed);
+    }
     _loadPrefs();
     WidgetsBinding.instance.addPostFrameCallback((_) => _db.ensureLoaded());
+    // Tombol "Affiliasi" tampil di title bar, sejajar ikon Pengaturan.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _emb) return;
+      _titleBtn = _buildTitleAffiliate();
+      titleBarExtra.value = _titleBtn;
+    });
   }
+
+  VoidCallback? _affTap;
+  Widget? _titleBtn;
+  final TitleBackSlot _titleBack = TitleBackSlot();
+  bool _titleRegScheduled = false;
+
+  /// Pastikan tombol Affiliasi terpasang di title bar (juga setelah hot reload,
+  /// saat initState tidak dijalankan ulang).
+  void _ensureTitleBtn() {
+    if (_titleBtn != null && identical(titleBarExtra.value, _titleBtn)) return;
+    if (_titleRegScheduled) return;
+    _titleRegScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _titleRegScheduled = false;
+      if (!mounted) return;
+      _titleBtn ??= _buildTitleAffiliate();
+      titleBarExtra.value = _titleBtn;
+    });
+  }
+
+  /// Biaya platform per pcs untuk kartu Laba (format sama dengan "Laba per pcs").
+  Widget _platformFeeMini(List<FeeLine> lines, double sell) {
+    final total = _sumFees(lines);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          'BIAYA PLATFORM / PCS',
+          style: TextStyle(
+            fontSize: 11.5,
+            letterSpacing: 0.5,
+            fontWeight: FontWeight.w700,
+            color: cSub,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _rp(total),
+          style: const TextStyle(
+            fontSize: 30,
+            fontWeight: FontWeight.w700,
+            color: _kPlatformOrange,
+          ),
+        ),
+        Text(
+          '${_fmtPct(sell > 0 ? total / sell * 100 : 0)} dari harga jual',
+          style: TextStyle(fontSize: 12.5, color: cSub),
+        ),
+      ],
+    );
+  }
+
+  /// Title bar desktop: menu "Alat ▾" + tombol Affiliasi.
+  Widget _buildTitleAffiliate() => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      const AlatMenuButton(onDark: true),
+      const SizedBox(width: 6),
+      _buildAffTip(),
+      const SizedBox(width: 6),
+      _buildInfoBiaya(),
+    ],
+  );
+
+  /// Menu "Info biaya": artikel resmi Shopee Seller Centre sebagai rujukan tarif.
+  Widget _buildInfoBiaya() => const InfoBiayaButton(
+    sumber: 'Shopee Seller Centre',
+    warna: _kShopeeOrange,
+    links: [
+      LinkBiaya(
+        judul: 'Biaya admin kategori',
+        url: 'https://seller.shopee.co.id/edu/article/15965',
+      ),
+      LinkBiaya(
+        judul: 'Gratis Ongkir XTRA',
+        url: 'https://seller.shopee.co.id/edu/article/7216',
+      ),
+      LinkBiaya(
+        judul: 'Biaya proses pesanan',
+        url: 'https://seller.shopee.co.id/edu/article/25787',
+      ),
+      LinkBiaya(
+        judul: 'Administrasi Mall',
+        url: 'https://seller.shopee.co.id/edu/article/6756',
+      ),
+    ],
+  );
+
+  Widget _buildAffTip() => _IosTip(
+    title: 'Affiliasi',
+    message:
+        'Komisi affiliasi dipotong dari harga jual dan mengurangi laba bersih.',
+    sections: const [
+      MapEntry(
+        'Apa ini?',
+        'Simulasi komisi affiliator per tier terhadap laba produk ini, '
+            'supaya kamu tahu komisi maksimal yang masih aman.',
+      ),
+      MapEntry(
+        'Cara pakai',
+        'Isi modal dan harga jual dulu, lalu ketuk untuk membuka simulasi. '
+            'Persentase yang dipilih bisa dipakai ke kolom Affiliasi.',
+      ),
+    ],
+    delay: const Duration(milliseconds: 450),
+    child: _TitleTextButton(
+      key: _affKey,
+      label: 'Affiliasi',
+      onTap: () => _affTap?.call(),
+    ),
+  );
 
   @override
   void dispose() {
+    _coret.dispose();
+    _titleBack.release();
+    final mine = _titleBtn;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mine != null && identical(titleBarExtra.value, mine)) {
+        titleBarExtra.value = null;
+      }
+    });
     _saveTimer?.cancel();
     _savePrefs();
+    final emb = widget.embed;
+    if (emb != null) {
+      emb.harga.removeListener(_onHargaEmbed);
+      if (emb.hitungFn == _embedHasil) {
+        emb.hitungFn = null;
+        emb.bagian = null; // widget bagian terikat State yang dilepas
+        emb.siap = false;
+      }
+    }
     _db.removeListener(_onDb);
-    _modal.dispose();
-    _sell.dispose();
-    _extra.dispose();
-    _aff.dispose();
+    if (!_emb) {
+      _modal.dispose();
+      _sell.dispose();
+      _extra.dispose();
+      _aff.dispose();
+    }
+    _tp.dispose();
+    _berat.dispose();
+    _pjg.dispose();
+    _lbr.dispose();
+    _tgg.dispose();
     _q.dispose();
     _qFocus.dispose();
+    _produkNama.dispose();
     super.dispose();
   }
 
   // ---------- state & penyimpanan ----------
+  // ---------- mode tertanam (layar Bandingkan) ----------
+  bool _embPinged = false;
+
+  /// Beritahu layar Bandingkan bahwa pengaturan / hasil brand ini berubah.
+  void _embPing() {
+    final emb = widget.embed;
+    if (emb == null || _embPinged) return;
+    _embPinged = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _embPinged = false;
+      if (!mounted) return;
+      emb.siap = _prefsLoaded && _db.ready;
+      emb.error = _db.error;
+      emb.ubah();
+    });
+  }
+
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _embPing();
+  }
+
+  void _onHargaEmbed() {
+    if (mounted) setState(() {});
+  }
+
+  /// Laba brand ini pada harga bersama, memakai pengaturan di layar ini.
+  BrandHasil? _embedHasil(double sell, double modal, double extra) {
+    final c = _cat;
+    if (c == null || !_prefsLoaded || !_db.ready) return null;
+    final cfg = _cfg;
+    final seller = _sellerLines(sell, cfg);
+    final p = max(sell - _sumFees(seller), 0.0);
+    final lines = [...seller, ..._computeFees(p, cfg)];
+    final profit = _profitAt(sell, modal, extra, cfg);
+    return BrandHasil(
+      kategori: c.group.isEmpty ? c.name : '${c.name}  ·  ${c.group}',
+      profit: profit,
+      potongan: sell - modal - extra - profit,
+      rincian: [
+        for (final l in lines)
+          if (l.amount != 0) (label: l.label, amount: l.amount),
+      ],
+    );
+  }
+
   void _onDb() {
     if (!mounted) return;
     setState(() {
@@ -1568,12 +1926,22 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   }
 
   Future<void> _loadPrefs() async {
-    final m = await _KalkFiles.readPrefs();
+    final m = _emb
+        ? await CmpStore.bacaBrand(widget.embed!.id)
+        : await _KalkFiles.readPrefs();
     if (!mounted) return;
     setState(() {
       _prefs = m;
       _mall = (m['mall'] as bool?) ?? false;
+      _star = (m['star'] as bool?) ?? false;
       _khusus = (m['khusus'] as bool?) ?? false;
+      _berat.text = (m['berat'] as String?) ?? '';
+      _pjg.text = (m['pjg'] as String?) ?? '';
+      _lbr.text = (m['lbr'] as String?) ?? '';
+      _tgg.text = (m['tgg'] as String?) ?? '';
+      _ukuranLanjut = (m['ukuranLanjut'] as bool?) ?? false;
+      final u0 = _ukuranOtomatis();
+      if (u0.ada) _khusus = u0.khusus; // berat / dimensi yang tersimpan menentukan ukuran
       _goOn = (m['go'] as bool?) ?? false;
       _promoOn = (m['promo'] as bool?) ?? false;
       _pph = (m['pph'] as bool?) ?? false;
@@ -1583,9 +1951,11 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       _opts
         ..clear()
         ..addAll(KalkOpt.values.where((o) => names.contains(o.name)));
-      _aff.text = (m['aff'] as String?) ?? '';
-      _modal.text = (m['modal'] as String?) ?? '';
-      _extra.text = (m['extra'] as String?) ?? '';
+      if (!_emb) {
+        _aff.text = (m['aff'] as String?) ?? '';
+        _modal.text = (m['modal'] as String?) ?? '';
+        _extra.text = (m['extra'] as String?) ?? '';
+      }
       _recent
         ..clear()
         ..addAll([for (final e in (m['recent'] as List?) ?? const []) '$e']);
@@ -1602,6 +1972,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       final sm = m['sells'];
       final am = m['autos'];
       final hasSell =
+          !_emb &&
           pkk != null &&
           sm is Map &&
           sm[pkk] is String &&
@@ -1615,6 +1986,22 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         _sell.text = sm[pkk] as String;
         _sellAuto = false;
       }
+      final tpm = m['tp'];
+      if (tpm is Map) {
+        _tpPct = tpm['pct'] != false;
+        _tpMargin = tpm['margin'] == true;
+        _tpMaxPct = ((tpm['maxPct'] as num?)?.toDouble() ?? 500)
+            .clamp(1.0, 1000000.0)
+            .toDouble();
+        _tpMaxRp = ((tpm['maxRp'] as num?)?.toDouble() ?? 100000)
+            .clamp(100.0, 1000000000000.0)
+            .toDouble();
+        final tv = tpm['v'];
+        if (tv is String && tv.isNotEmpty) {
+          _tp.text = _tpPct ? tv : rpGroup(tv);
+        }
+      }
+      _sugOpen = m['sugOpen'] != false;
       _prefsLoaded = true;
       _restoreCat();
     });
@@ -1662,7 +2049,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     }
     if (pk != null) {
       if (_sell.text.isNotEmpty) {
-        sells[pk] = _sell.text;
+        sells[pk] = rpDigits(_sell.text);
       } else {
         sells.remove(pk);
       }
@@ -1678,22 +2065,40 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     }
     _prefs = {
       'mall': _mall,
+      'star': _star,
       'khusus': _khusus,
+      'berat': _berat.text,
+      'pjg': _pjg.text,
+      'lbr': _lbr.text,
+      'tgg': _tgg.text,
+      'ukuranLanjut': _ukuranLanjut,
       'go': _goOn,
       'promo': _promoOn,
       'pph': _pph,
       'tenor': _tenor,
       'aff': _aff.text,
-      'modal': _modal.text,
-      'extra': _extra.text,
+      'modal': rpDigits(_modal.text),
+      'extra': rpDigits(_extra.text),
       'recent': _recent,
       'custom': [for (final f in _customs) f.toJson()],
       'opts': [for (final o in _opts) o.name],
       'cats': cats,
       'sells': sells,
       'autos': autos,
+      'sugOpen': _sugOpen,
+      'tp': {
+        'pct': _tpPct,
+        'margin': _tpMargin,
+        'maxPct': _tpMaxPct,
+        'maxRp': _tpMaxRp,
+        'v': _tpPct ? _tp.text : rpDigits(_tp.text),
+      },
     };
-    unawaited(_KalkFiles.writePrefs(_prefs));
+    unawaited(
+      _emb
+          ? CmpStore.tulisBrand(widget.embed!.id, _prefs)
+          : _KalkFiles.writePrefs(_prefs),
+    );
   }
 
   /// Auto-simpan (tertunda 0,5 dtk): modal, harga jual, biaya lain, affiliasi, pilihan biaya.
@@ -1723,6 +2128,273 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     _savePrefs();
   }
 
+  String _fmtBerat(double g) {
+    String n(double v, int d) {
+      final t = v.toStringAsFixed(d);
+      return t.contains('.') ? t.replaceFirst(RegExp(r'\.?0+$'), '') : t;
+    }
+
+    return g >= 1000 ? '${n(g / 1000, 2)} kg' : '${n(g, 0)} gr';
+  }
+
+  /// Ukuran Gratis Ongkir XTRA dari berat + dimensi produk (kebijakan Shopee).
+  ({bool ada, bool khusus, List<String> alasan, double? berat}) _ukuranOtomatis() {
+    final b = _gramKetik(_berat.text);
+    final p = _cmKetik(_pjg.text), l = _cmKetik(_lbr.text), t = _cmKetik(_tgg.text);
+    final sisi = [p, l, t].whereType<double>().where((v) => v > 0).toList();
+    final vol = (p != null && l != null && t != null && p > 0 && l > 0 && t > 0) ? p * l * t : null;
+    final alasan = <String>[];
+    if (b != null && b >= 5000) alasan.add('Berat ${_fmtBerat(b)} (≥ 5 kg)');
+    if (sisi.any((v) => v >= 60)) alasan.add('Ada sisi ≥ 60 cm');
+    if (vol != null && vol >= 20000) {
+      alasan.add('Volume ${rpGroup(vol.round().toString())} cm³ (≥ 20.000)');
+    }
+    return (ada: b != null || sisi.isNotEmpty, khusus: alasan.isNotEmpty, alasan: alasan, berat: b);
+  }
+
+  /// Dipanggil tiap berat / dimensi berubah: ukuran Biasa / Khusus ikut otomatis.
+  /// Bila semua kolom dikosongkan, pilihan manual terakhir tetap dipakai.
+  void _ukuranBerubah() {
+    final u = _ukuranOtomatis();
+    _set(() {
+      if (u.ada) _khusus = u.khusus;
+    });
+  }
+
+  /// Kotak isian berat / dimensi: garis tepi jelas + ikon pensil supaya terlihat bisa diisi / diubah.
+  Widget _kotakUkuran(
+    String label,
+    TextEditingController c, {
+    String? suffix,
+    String? hint,
+    bool angka = true,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(label, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: cSub)),
+      const SizedBox(height: 4),
+      SizedBox(
+        height: 38,
+        child: TextField(
+          controller: c,
+          onChanged: (_) => _ukuranBerubah(),
+          keyboardType: angka ? const TextInputType.numberWithOptions(decimal: true) : TextInputType.text,
+          inputFormatters: angka ? [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))] : null,
+          style: TextStyle(fontSize: 14, color: cText),
+          decoration: InputDecoration(
+            isDense: true,
+            filled: true,
+            fillColor: cSurface,
+            suffixText: suffix,
+            hintText: hint,
+            hintStyle: TextStyle(fontSize: 14, color: cMute),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide(color: cLine),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide(color: accent, width: 1.5),
+            ),
+          ),
+        ),
+      ),
+    ],
+  );
+
+  /// Berat produk + ukuran otomatis (Biasa / Khusus). Dimensi ada di baris "Dimensi produk".
+  Widget _panelUkuran() {
+    final u = _ukuranOtomatis();
+    final adaDim = _pjg.text.trim().isNotEmpty || _lbr.text.trim().isNotEmpty || _tgg.text.trim().isNotEmpty;
+    final buka = _ukuranLanjut || adaDim;
+    final warna = u.khusus ? _kPlatformOrange : const Color(0xFF0E9F6E);
+    final teks = u.khusus ? const Color(0xFFC93400) : const Color(0xFF1E8E3E);
+    final p = _cmKetik(_pjg.text), l = _cmKetik(_lbr.text), t = _cmKetik(_tgg.text);
+    final vol = (p != null && l != null && t != null && p > 0 && l > 0 && t > 0) ? p * l * t : null;
+    String cm(double v) => v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1);
+
+    // Baris gaya daftar iOS: judul kiri, ringkasan + panah kanan.
+    Widget baris(String judul, String nilai, bool terbuka, VoidCallback onTap) => GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        decoration: BoxDecoration(color: cSurface, borderRadius: BorderRadius.circular(12)),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(judul, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: cText)),
+            ),
+            Flexible(
+              child: Text(
+                nilai,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5, color: cMute),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Icon(terbuka ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 14, color: cMute),
+          ],
+        ),
+      ),
+    );
+
+    Widget aturan(Color c, String judul, String isi) => Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Container(width: 8, height: 8, decoration: BoxDecoration(color: c, shape: BoxShape.circle)),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(text: '$judul  ', style: TextStyle(fontWeight: FontWeight.w700, color: cText)),
+                  TextSpan(text: isi),
+                ],
+              ),
+              style: TextStyle(fontSize: 12, height: 1.35, color: cSub),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    Widget hasil() => Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: u.ada ? Color.alphaBlend(warna.withValues(alpha: isDark ? 0.16 : 0.09), cSurface) : cSurface,
+        borderRadius: BorderRadius.circular(12),
+        border: u.ada ? Border.all(color: warna.withValues(alpha: 0.5), width: 1.2) : null,
+      ),
+      child: !u.ada
+          ? Text(
+              'Isi berat produk, ukuran dipilih otomatis. Kosong = pilih manual di kartu Gratis Ongkir XTRA di bawah.',
+              style: TextStyle(fontSize: 12.5, height: 1.35, color: cSub),
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  u.khusus ? 'Ukuran Khusus' : 'Ukuran Biasa',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: teks),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  u.berat == null ? 'Otomatis dari dimensi' : 'Otomatis dari berat ${_fmtBerat(u.berat!)}',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cText),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  u.khusus ? '${u.alasan.join(' · ')}.' : 'Memenuhi semua syarat Ukuran Biasa.',
+                  style: TextStyle(fontSize: 12, height: 1.35, color: cSub),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Tarif Gratis Ongkir XTRA memakai ukuran ${u.khusus ? 'Khusus' : 'Biasa'}.',
+                  style: TextStyle(fontSize: 12, height: 1.35, color: cSub),
+                ),
+              ],
+            ),
+    );
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(color: cSurface2, borderRadius: BorderRadius.circular(14)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Ukuran Gratis Ongkir XTRA', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: cText)),
+          const SizedBox(height: 3),
+          Text(
+            'Isi berat produk setelah dikemas, ukuran Biasa / Khusus dipilih otomatis.',
+            style: TextStyle(fontSize: 12, height: 1.35, color: cSub),
+          ),
+          const SizedBox(height: 10),
+          _kotakUkuran('Berat produk', _berat, hint: '500 gr atau 1,5 kg', angka: false),
+          const SizedBox(height: 4),
+          Text(
+            u.berat == null ? 'gr atau kg, tanpa satuan dianggap gram' : '= ${rpGroup(u.berat!.round().toString())} gram',
+            style: TextStyle(fontSize: 11.5, color: cMute),
+          ),
+          const SizedBox(height: 10),
+          hasil(),
+          const SizedBox(height: 10),
+          baris(
+            'Dimensi produk',
+            vol != null ? '${cm(p!)} × ${cm(l!)} × ${cm(t!)} cm' : (adaDim ? 'Belum lengkap' : 'Opsional'),
+            buka,
+            () => _set(() => _ukuranLanjut = !buka),
+          ),
+          if (buka) ...[
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: _kotakUkuran('Panjang', _pjg, suffix: 'cm', hint: '0')),
+                const SizedBox(width: 8),
+                Expanded(child: _kotakUkuran('Lebar', _lbr, suffix: 'cm', hint: '0')),
+                const SizedBox(width: 8),
+                Expanded(child: _kotakUkuran('Tinggi', _tgg, suffix: 'cm', hint: '0')),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    vol == null
+                        ? 'Ukuran produk setelah dikemas.'
+                        : 'Volume ${rpGroup(vol.round().toString())} cm³',
+                    style: TextStyle(fontSize: 11.5, height: 1.35, color: cSub),
+                  ),
+                ),
+                if (adaDim)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      _pjg.clear();
+                      _lbr.clear();
+                      _tgg.clear();
+                      _ukuranBerubah();
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 10, top: 2, bottom: 2),
+                      child: const Text(
+                        'Kosongkan',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFFFF3B30)),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 8),
+          baris('Aturan ukuran Shopee', '', _aturanUkuran, () => _set(() => _aturanUkuran = !_aturanUkuran)),
+          if (_aturanUkuran)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+              child: Column(
+                children: [
+                  aturan(const Color(0xFF0E9F6E), 'Biasa', 'berat di bawah 5 kg, tiap sisi di bawah 60 cm, dan volume di bawah 20.000 cm³.'),
+                  aturan(_kPlatformOrange, 'Khusus', 'berat 5 kg atau lebih, salah satu sisi 60 cm atau lebih, atau volume 20.000 cm³ atau lebih.'),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   void _toggleOpt(KalkOpt o, bool v) => _set(() {
     if (v) {
       _opts.add(o);
@@ -1744,6 +2416,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     procRate: _procRate,
     affPct: _pctIn(_aff.text),
     mall: _mall,
+    star: _star,
     khusus: _khusus,
     goOn: _goOn,
     promoOn: _promoOn,
@@ -1761,6 +2434,13 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   );
 
   // ---------- potongan kecil ----------
+  /// Label kategori terpilih untuk saran harga coret.
+  String? _labelCoret() {
+    final c = _cat;
+    if (c == null) return null;
+    return c.group.isEmpty ? c.name : '${c.group} › ${c.name}';
+  }
+
   Widget _sec(String n, String t, {Widget? trailing}) => Padding(
     padding: const EdgeInsets.only(bottom: 6),
     child: Row(
@@ -1787,10 +2467,10 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
           child: Text(
             t.toUpperCase(),
             style: TextStyle(
-              fontSize: 11.5,
+              fontSize: 12,
               letterSpacing: 0.5,
-              fontWeight: FontWeight.w700,
-              color: cSub,
+              fontWeight: FontWeight.w800,
+              color: cText,
             ),
           ),
         ),
@@ -1846,11 +2526,13 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
             setState(() {});
           },
           keyboardType: TextInputType.numberWithOptions(decimal: decimal),
-          inputFormatters: [
-            FilteringTextInputFormatter.allow(
-              RegExp(decimal ? r'[0-9.,]' : r'[0-9]'),
-            ),
-          ],
+          inputFormatters: (!decimal && prefix == 'Rp ' && !_emb)
+              ? const [RpFormatter()]
+              : [
+                  FilteringTextInputFormatter.allow(
+                    RegExp(decimal ? r'[0-9.,]' : r'[0-9]'),
+                  ),
+                ],
           style: TextStyle(fontSize: 14, color: cText),
           decoration: InputDecoration(
             isDense: true,
@@ -1983,18 +2665,29 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   /// Chip nominal biaya sesuai status toko. Star → "Star D · Admin 8%";
   /// Mall → "Mall D · Admin 10% · Fee 1,8% · maks Rp50.000".
   List<Widget> _statusChips(FeeCategory c) {
-    Widget chip(String text, Color tone) => Container(
+    Widget chip(String label, String value) => Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: tone.withValues(alpha: 0.12),
+        color: isDark ? cSurface2 : Colors.white,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          color: tone,
+      child: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: label,
+              style: TextStyle(fontSize: 11, color: cSub),
+            ),
+            if (value.isNotEmpty)
+              TextSpan(
+                text: ' $value',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: cText,
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -2012,19 +2705,13 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     // Mall → hanya biaya Mall.
     if (!_mall) {
       return [
-        chip(
-          'Star${star.isEmpty ? '' : ' $star'} · Admin ${_fmtPct(c.admin)}',
-          accent,
-        ),
+        chip('Star${star.isEmpty ? '' : ' $star'} · Admin', _fmtPct(c.admin)),
       ];
     }
     return [
       mallParts.isNotEmpty
-          ? chip(
-              'Mall${mall.isEmpty ? '' : ' $mall'} · ${mallParts.join(' · ')}',
-              const Color(0xFF7C3AED),
-            )
-          : chip('Mall · data tidak tersedia', cMute),
+          ? chip('Mall${mall.isEmpty ? '' : ' $mall'} ·', mallParts.join(' · '))
+          : chip('Mall · data tidak tersedia', ''),
     ];
   }
 
@@ -2040,98 +2727,105 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     _set(() => _cat = c);
   }
 
+  /// Lingkaran penanda di kanan kartu kategori: terisi + centang = terpilih.
+  Widget _catCheck(bool on) => Container(
+    width: 22,
+    height: 22,
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: on ? _kCatTone : Colors.transparent,
+      shape: BoxShape.circle,
+      border: on
+          ? null
+          : Border.all(color: _kCatTone.withValues(alpha: 0.4), width: 1.5),
+    ),
+    child: on ? const Icon(Icons.check, size: 14, color: Colors.white) : null,
+  );
+
   Widget _catRow(FeeCategory c) {
-    final pct = _mall ? (c.adminMall ?? c.admin) : c.admin;
-    final sub = [
-      if (c.group.isNotEmpty) c.group,
-      if (c.kode.isNotEmpty) 'Kode ${c.kode}',
-    ].join(' · ');
+    final sub = c.group;
     final chips = _statusChips(c);
-    return InkWell(
-      onTap: () => _pickCat(c),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    c.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: cText,
-                    ),
-                  ),
-                  if (sub.isNotEmpty)
-                    Text(
-                      sub,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: cMute),
-                    ),
-                  if (chips.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Wrap(spacing: 6, runSpacing: 4, children: chips),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
+    return Container(
+      decoration: BoxDecoration(
+        color: _kCatTone.withValues(alpha: isDark ? 0.14 : 0.07),
+        border: Border.all(color: _kCatTone.withValues(alpha: 0.28)),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => _pickCat(c),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
+            child: Row(
               children: [
-                Text(
-                  _fmtPct(pct),
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: cText,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        c.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: cText,
+                        ),
+                      ),
+                      if (sub.isNotEmpty)
+                        Text(
+                          sub,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.5, color: cSub),
+                        ),
+                      if (chips.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: chips,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                if (c.code.isNotEmpty)
-                  Text(
-                    'ID ${c.code}',
-                    style: TextStyle(fontSize: 11, color: cMute),
-                  ),
+                const SizedBox(width: 8),
+                _catCheck(false),
               ],
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _catList(List<FeeCategory> list, {String? empty}) => Container(
-    constraints: const BoxConstraints(maxHeight: 340),
-    decoration: BoxDecoration(
-      color: cSurface,
-      border: Border.all(color: cLine),
-      borderRadius: BorderRadius.circular(12),
-    ),
-    clipBehavior: Clip.antiAlias,
-    child: list.isEmpty
-        ? Padding(
-            padding: const EdgeInsets.all(12),
-            child: Text(
-              empty ?? 'Tidak ada data.',
-              style: TextStyle(fontSize: 12.5, color: cSub),
-            ),
-          )
-        : ListView.separated(
+  Widget _catList(List<FeeCategory> list, {String? empty}) => list.isEmpty
+      ? Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: cSurface,
+            border: Border.all(color: cLine),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            empty ?? 'Tidak ada data.',
+            style: TextStyle(fontSize: 12.5, color: cSub),
+          ),
+        )
+      : ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 340),
+          child: ListView.separated(
             shrinkWrap: true,
             padding: EdgeInsets.zero,
             itemCount: list.length,
-            separatorBuilder: (_, __) =>
-                Divider(height: 1, thickness: 0.5, color: cLine),
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
             itemBuilder: (_, i) => _catRow(list[i]),
           ),
-  );
+        );
 
   /// Isi area di bawah kolom pencarian saat belum mengetik: kategori terakhir
   /// dipakai, saran kategori, dan penjelajah kategori utama.
@@ -2286,14 +2980,20 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   );
 
   Widget _selectedCatCard(FeeCategory cat) {
-    final pct = _mall ? (cat.adminMall ?? cat.admin) : cat.admin;
     final mallDiff = _mall && cat.mallName != null && cat.mallName != cat.name;
     final chips = _statusChips(cat);
+    final info = [
+      if (cat.kode.isNotEmpty) 'Kode ${cat.kode}',
+      if (cat.code.isNotEmpty) 'ID kategori ${cat.code}',
+      if (mallDiff) 'Nama di tab Mall: ${cat.mallName}',
+      if (_mall && cat.adminMall == null)
+        'Data Mall untuk kategori ini tidak ditemukan — memakai tarif Non-Star.',
+    ].join('\n');
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+      padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
       decoration: BoxDecoration(
-        color: accent.withValues(alpha: 0.08),
-        border: Border.all(color: accent.withValues(alpha: 0.35)),
+        color: _kCatTone.withValues(alpha: isDark ? 0.16 : 0.10),
+        border: Border.all(color: _kCatTone.withValues(alpha: 0.35)),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Row(
@@ -2306,21 +3006,20 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                   cat.name,
                   style: TextStyle(
                     fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w700,
                     color: cText,
                   ),
                 ),
                 if (cat.group.isNotEmpty)
                   Text(cat.group, style: TextStyle(fontSize: 11.5, color: cMute)),
-                const SizedBox(height: 2),
-                Text(
-                  '${_mall ? 'Mall' : 'Admin'} ${_fmtPct(pct)}'
-                  '${cat.kode.isEmpty ? '' : ' · Kode ${cat.kode}'}'
-                  '${cat.code.isEmpty ? '' : ' · ID kategori ${cat.code}'}'
-                  '${mallDiff ? '\nNama di tab Mall: ${cat.mallName}' : ''}'
-                  '${_mall && cat.adminMall == null ? '\nData Mall untuk kategori ini tidak ditemukan — memakai tarif Non-Star.' : ''}',
-                  style: TextStyle(fontSize: 12, color: cSub, height: 1.35),
-                ),
+                if (info.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      info,
+                      style: TextStyle(fontSize: 11.5, color: cSub, height: 1.35),
+                    ),
+                  ),
                 if (chips.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(top: 6),
@@ -2329,14 +3028,20 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
               ],
             ),
           ),
-          IconButton(
-            tooltip: 'Hapus pilihan',
-            visualDensity: VisualDensity.compact,
-            icon: Icon(Icons.close, size: 18, color: cSub),
-            onPressed: () {
-              _set(() => _cat = null);
-              _qFocus.requestFocus();
-            },
+          // Centang = kategori terpilih; ketuk untuk melepas dan mencari kategori lain.
+          Padding(
+            padding: const EdgeInsets.only(left: 8),
+            child: Tooltip(
+              message: 'Hapus pilihan',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  _set(() => _cat = null);
+                  _qFocus.requestFocus();
+                },
+                child: _catCheck(true),
+              ),
+            ),
           ),
         ],
       ),
@@ -2389,7 +3094,8 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     return out;
   }
 
-  Widget _catBlock() {
+  Widget _catBlock({bool cari = true, bool daftar = true}) {
+    if (!daftar) return _catSearchField();
     if (!_db.ready) {
       if (_db.loading) {
         return Padding(
@@ -2425,7 +3131,9 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
 
     final cat = _cat;
     final q = _q.text.trim();
-    final children = <Widget>[_catSearchField(), const SizedBox(height: 10)];
+    final children = <Widget>[
+      if (cari) ...[_catSearchField(), const SizedBox(height: 10)],
+    ];
 
     if (q.isNotEmpty) {
       children.add(
@@ -2632,7 +3340,10 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
             ? 'Pilih kategori dulu'
             : replaced
             ? 'Diganti tarif Promo Iklan'
-            : (r == null ? 'Tarif tidak ada di data biaya' : _rateSub(r)),
+            : (r == null ? 'Tarif tidak ada di data biaya' : _rateSub(r)) +
+                  ((on && _ukuranOtomatis().ada && _ukuranOtomatis().khusus == khusus)
+                      ? '\nOtomatis dari berat / ukuran'
+                      : ''),
         on: on,
         amount: replaced ? null : amt(r),
         tip: _tipOf(
@@ -2685,7 +3396,12 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     Widget optTile(KalkOpt o) {
       final r = _db.opt.rate(o, tenor: _effTenor, reducedVideo: reduced);
       final on = _opts.contains(o);
+      final kecuali = o == KalkOpt.preOrder && (cat?.preOrderKecuali ?? false);
       var sub = r == null ? 'Tarif tidak ada di data biaya' : _rateSub(r);
+      if (kecuali) {
+        sub = 'Kategori ini dikecualikan, tidak dipotong'
+            '${r == null ? '' : '\n(tarif normal ${_rateSub(r)})'}';
+      }
       if (o == KalkOpt.video &&
           _db.opt.videoReduced != null &&
           _db.opt.video != null) {
@@ -2697,7 +3413,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         title: o.title,
         sub: sub,
         on: on,
-        amount: amt(r),
+        amount: kecuali ? null : amt(r),
         tip: _tipOf(o.name, r: r),
         onTap: (r == null && !on) ? null : () => _toggleOpt(o, !on),
       );
@@ -2767,11 +3483,54 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         ),
         _grid([go(false), go(true), promoTile]),
         _cap('Program opsional'),
+        if (_opts.contains(KalkOpt.preOrder) && (_cat?.preOrderKecuali ?? false))
+          _preOrderBanner(),
         _grid(optTiles),
         _cap('Pajak'),
         _grid([pajak]),
         _customSection(sell, price),
       ],
+    );
+  }
+
+  /// Peringatan: pre-order aktif, tapi kategori terpilih termasuk pengecualian.
+  Widget _preOrderBanner() {
+    final nama = _cat?.name ?? 'ini';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
+        decoration: BoxDecoration(
+          color: _kPlatformOrange.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(
+              CupertinoIcons.exclamationmark_circle_fill,
+              size: 16,
+              color: _kPlatformOrange,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Pre-order aktif, tapi "$nama" termasuk jenis produk yang dikecualikan '
+                'dari biaya pre-order Shopee. Biayanya tidak dipotong dan tidak dihitung '
+                'di Rincian Penghasilan.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.35,
+                  color: isDark
+                      ? Colors.orange.shade200
+                      : const Color(0xFF7A4A12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2863,7 +3622,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                       minHeight: 30,
                     ),
                     icon: Icon(CupertinoIcons.pencil, size: 16, color: cSub),
-                    onPressed: () => _editCustom(f),
+                    onPressed: () => _editCustom(base: base, f: f),
                   ),
                   IconButton(
                     tooltip: 'Hapus',
@@ -2914,7 +3673,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                       ? 'Voucher, subsidi, atau diskon dari seller. Masuk ke '
                             '"Voucher & Subsidi" dan mengurangi harga jual.'
                       : 'Biaya dari platform di luar daftar di atas. Masuk ke '
-                            '"Biaya Layanan" dan dihitung dari harga setelah diskon seller.',
+                            '"Biaya Promosi" dan dihitung dari harga setelah diskon seller.',
                 ),
               ],
             ),
@@ -2924,7 +3683,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         for (final f in items) item(f),
         InkWell(
           borderRadius: BorderRadius.circular(10),
-          onTap: () => _editCustom(),
+          onTap: () => _editCustom(base: seller ? price : net),
           child: Container(
             padding: const EdgeInsets.symmetric(vertical: 10),
             decoration: BoxDecoration(
@@ -2952,173 +3711,16 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     );
   }
 
-  /// Dialog tambah / ubah biaya kustom (nilai dalam % + maksimal, atau Rp).
-  Future<void> _editCustom([CustomFee? f]) async {
-    final name = TextEditingController(text: f?.name ?? '');
-    final val = TextEditingController(text: f == null ? '' : _numText(f.value));
-    final cap = TextEditingController(
-      text: f?.cap == null ? '' : _numText(f!.cap!),
-    );
-    var pct = f?.pct ?? true;
-    var seller = f?.seller ?? _customSeller;
-
+  /// Buka popup terpisah untuk tambah / ubah biaya kustom. Biaya platform dan
+  /// biaya seller punya halaman sendiri (tanpa pilihan kelompok) agar tidak tertukar.
+  Future<void> _editCustom({required double base, CustomFee? f}) async {
+    final seller = f?.seller ?? _customSeller;
     final res = await showDialog<CustomFee>(
       context: context,
       useRootNavigator: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, set) {
-          final v = double.tryParse(val.text.replaceAll(',', '.')) ?? 0;
-          final cp = int.tryParse(cap.text.replaceAll(RegExp(r'[^0-9]'), ''));
-          final ok = name.text.trim().isNotEmpty && v > 0 && (!pct || v <= 100);
-
-          Widget label(String t) => Padding(
-            padding: const EdgeInsets.only(bottom: 4, top: 12),
-            child: Text(t, style: TextStyle(fontSize: 12, color: cSub)),
-          );
-          Widget box(
-            TextEditingController c, {
-            String? prefix,
-            String? suffix,
-            String? hint,
-            bool dec = false,
-            bool text = false,
-          }) => SizedBox(
-            height: 38,
-            child: TextField(
-              controller: c,
-              onChanged: (_) => set(() {}),
-              keyboardType: text
-                  ? TextInputType.text
-                  : TextInputType.numberWithOptions(decimal: dec),
-              inputFormatters: text
-                  ? null
-                  : [
-                      FilteringTextInputFormatter.allow(
-                        RegExp(dec ? r'[0-9.,]' : r'[0-9]'),
-                      ),
-                    ],
-              style: TextStyle(fontSize: 14, color: cText),
-              decoration: InputDecoration(
-                isDense: true,
-                filled: true,
-                fillColor: cSurface2,
-                prefixText: prefix,
-                suffixText: suffix,
-                hintText: hint,
-                hintStyle: TextStyle(fontSize: 14, color: cMute),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 10,
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide.none,
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(color: accent, width: 1.5),
-                ),
-              ),
-            ),
-          );
-
-          return Dialog(
-            backgroundColor: cSurface,
-            insetPadding: const EdgeInsets.all(20),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 360),
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(18),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      f == null ? 'Tambah biaya' : 'Ubah biaya',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.3,
-                        color: cText,
-                      ),
-                    ),
-                    label('Nama biaya'),
-                    box(name, hint: 'mis. Voucher toko', text: true),
-                    label('Kelompok'),
-                    _SegControl(
-                      labels: const ['Biaya platform', 'Biaya seller'],
-          colors: [_kPlatformOrange, accent],
-                      index: seller ? 1 : 0,
-                      onChanged: (i) => set(() => seller = i == 1),
-                    ),
-                    label('Jenis nilai'),
-                    _SegControl(
-                      labels: const ['Persen (%)', 'Rupiah (Rp)'],
-                      index: pct ? 0 : 1,
-                      onChanged: (i) => set(() => pct = i == 0),
-                    ),
-                    label(pct ? 'Nilai (%)' : 'Nilai (Rp)'),
-                    box(
-                      val,
-                      prefix: pct ? null : 'Rp ',
-                      suffix: pct ? '%' : null,
-                      dec: pct,
-                      hint: '0',
-                    ),
-                    if (pct) ...[
-                      label('Biaya maksimal (opsional)'),
-                      box(cap, prefix: 'Rp ', hint: 'Tanpa batas'),
-                    ],
-                    const SizedBox(height: 18),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx),
-                          child: const Text('Batal'),
-                        ),
-                        const SizedBox(width: 6),
-                        FilledButton(
-                          onPressed: !ok
-                              ? null
-                              : () => Navigator.pop(
-                                  ctx,
-                                  CustomFee(
-                                    id:
-                                        f?.id ??
-                                        '${DateTime.now().microsecondsSinceEpoch}',
-                                    name: name.text.trim(),
-                                    seller: seller,
-                                    pct: pct,
-                                    value: v,
-                                    cap: (pct && cp != null && cp > 0)
-                                        ? cp.toDouble()
-                                        : null,
-                                    on: f?.on ?? true,
-                                  ),
-                                ),
-                          child: const Text('Simpan'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
+      barrierColor: const Color(0x59000000),
+      builder: (_) => _CustomFeePage(seller: seller, base: base, fee: f),
     );
-
-    // controller dilepas setelah animasi tutup dialog selesai
-    Future<void>.delayed(const Duration(milliseconds: 400), () {
-      name.dispose();
-      val.dispose();
-      cap.dispose();
-    });
     if (res == null || !mounted) return;
     _set(() {
       final i = _customs.indexWhere((e) => e.id == res.id);
@@ -3164,24 +3766,11 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       ...groups.keys.where((k) => !order.contains(k)),
     ];
 
-    Widget box(List<Widget> children) => Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      decoration: BoxDecoration(
-        color: cSurface,
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x0F000000),
-            blurRadius: 12,
-            offset: Offset(0, 2),
-          ),
-        ],
-        borderRadius: BorderRadius.circular(14),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: children,
-      ),
+    // Tiap bagian hanya berupa kolom; pembungkus kartu SATU saja ada di return paling bawah,
+    // jadi seluruh rincian penghasilan menyatu dalam satu kartu.
+    Widget box(List<Widget> children) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: children,
     );
 
     Widget line() => Divider(height: 1, thickness: 1, color: cLine);
@@ -3265,7 +3854,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                     icon: CupertinoIcons.question_circle,
                     size: 15,
                     pad: 3,
-                    color: helpColor ?? accent,
+                    color: helpColor ?? _kShopeeOrange, // ikon ? mengikuti warna platform
                   ),
               ],
             ),
@@ -3285,6 +3874,22 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     );
 
     Widget feeRow(FeeLine l) {
+      if (l.kecuali) {
+        return row(
+          l.label,
+          'Tidak dipotong',
+          tag: l.tag,
+          vColor: cMute,
+          helpSub: l.group,
+          details: [
+            if (_cat != null) MapEntry('Kategori Aktif', _cat!.name),
+            MapEntry('Program Aktif', l.label),
+            const MapEntry('Status', 'Dikecualikan, tidak terhitung'),
+            MapEntry('Perhitungan', sp(0)),
+          ],
+          help: l.note,
+        );
+      }
       final r = l.rate;
       final isGo = l.group == _gGo;
       return row(
@@ -3293,7 +3898,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         tag: l.tag,
         helpTitle: isGo ? 'Gratis Ongkir XTRA · ${l.label}' : null,
         helpSub: l.group,
-        helpColor: l.promo ? accent : null,
+        helpColor: l.promo ? _kShopeeOrange : null,
         details: [
           if (_cat != null) MapEntry('Kategori Aktif', _cat!.name),
           MapEntry(
@@ -3482,9 +4087,13 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         : const SizedBox.shrink();
 
     // ----- ringkasan & hasil akhir -----
-    final tint = good.withValues(alpha: 0.12);
     final summary = box([
-      head('Ringkasan Penghasilan', sp(income), color: good, bg: tint),
+      head(
+        'Ringkasan Penghasilan',
+        sp(income),
+        color: good,
+        labelColor: cText,
+      ),
       ...rows([
         row('Total Biaya Platform', '-${sp(fees)}', vColor: bad),
         if (extra > 0) row('Biaya Lain', '-${sp(extra)}', vColor: bad),
@@ -3504,7 +4113,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         'Hasil Akhir',
         'Margin ${_fmtPct(profit * 100 / sell)}',
         color: good,
-        bg: tint,
+        labelColor: cText,
       ),
       line(),
       row(
@@ -3514,12 +4123,8 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         help: 'Harga $modalName per pcs.',
       ),
       Container(
-        margin: const EdgeInsets.fromLTRB(8, 2, 8, 8),
+        margin: const EdgeInsets.fromLTRB(0, 2, 0, 6),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          color: profitColor.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(8),
-        ),
         child: Row(
           children: [
             Expanded(
@@ -3528,7 +4133,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                 style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w700,
-                  color: profitColor,
+                  color: cText,
                 ),
               ),
             ),
@@ -3546,18 +4151,81 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       ),
     ]);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        top,
-        orderBox,
-        discBox,
-        ...feeBoxes,
-        otherBox,
-        summary,
-        result,
-      ],
+    // Satu kartu utuh; antar bagian dipisah garis tipis (bagian kosong dilewati).
+    final sections = <Widget>[
+      top,
+      orderBox,
+      discBox,
+      ...feeBoxes,
+      otherBox,
+      summary,
+      result,
+    ].where((w) => w is! SizedBox).toList();
+
+    return Container(
+      decoration: BoxDecoration(
+        color: cSurface,
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0F000000),
+            blurRadius: 12,
+            offset: Offset(0, 2),
+          ),
+        ],
+        borderRadius: BorderRadius.circular(14),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < sections.length; i++) ...[
+            if (i > 0) line(),
+            sections[i],
+          ],
+        ],
+      ),
     );
+  }
+
+  // ---------- target profit bebas (bar + popup pengaturan) ----------
+  double get _tpValue => _tpPct
+      ? (double.tryParse(_tp.text.replaceAll(',', '.')) ?? 0)
+      : (double.tryParse(rpDigits(_tp.text)) ?? 0);
+
+  /// Panjang slider target saat ini (margin dibatasi 99%).
+  double get _tpMaxNow =>
+      _tpPct ? (_tpMargin ? min(_tpMaxPct, 99.0) : _tpMaxPct) : _tpMaxRp;
+
+  /// Harga jual (belum dibulatkan) agar target profit tercapai. null bila target
+  /// kosong / tidak mungkin tercapai.
+  double? _tpPrice(double modal, double extra, _Cfg cfg) {
+    final v = _tpValue;
+    if (v <= 0) return null;
+    if (_tpPct && _tpMargin) {
+      return _sellForMargin(modal, extra, cfg, min(v, 99.0));
+    }
+    final rp = _tpPct ? (modal + extra) * v / 100 : v;
+    return _sellForProfit(modal, extra, cfg, rp);
+  }
+
+  Future<void> _openTpSettings() async {
+    final res = await showDialog<_TpSettings>(
+      context: context,
+      useRootNavigator: true,
+      barrierColor: const Color(0x59000000),
+      builder: (_) => _TpSettingsDialog(
+        margin: _tpMargin,
+        maxPct: _tpMaxPct,
+        maxRp: _tpMaxRp,
+      ),
+    );
+    if (res == null || !mounted) return;
+    setState(() {
+      _tpMargin = res.margin;
+      _tpMaxPct = res.maxPct;
+      _tpMaxRp = res.maxRp;
+    });
+    _autoSave();
   }
 
   /// Harga tingkat saran [name] (Impas / Tipis / Sedang / Tinggi), dibulatkan seperti
@@ -3570,6 +4238,10 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     double? minSell,
   ) {
     if (name == 'Impas') return minSell?.ceilToDouble();
+    if (name == 'Target') {
+      final r = _tpPrice(modal, extra, cfg);
+      return r == null ? null : (r / 100).ceil() * 100.0;
+    }
     final p = _profileOf(cfg.cat);
     final m = name == 'Tipis'
         ? p.tipis
@@ -3611,7 +4283,14 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     Widget row(int i) {
       final t = tiers[i];
       final on = _sellAuto && t.name == _autoTier; // tingkat Auto yang aktif
-      final c = t.name == 'Impas' ? cSub : accent;
+      // warna status per tingkat: Impas merah, Tipis oranye, Sedang biru, Tinggi hijau
+      final Color c = switch (t.name) {
+        'Impas' => isDark ? Colors.red.shade300 : Colors.red.shade600,
+        'Tipis' => isDark ? Colors.orange.shade300 : Colors.orange.shade800,
+        'Sedang' => isDark ? Colors.blue.shade300 : Colors.blue.shade700,
+        'Tinggi' => isDark ? Colors.green.shade300 : Colors.green.shade700,
+        _ => accent,
+      };
       return InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: () {
@@ -3631,7 +4310,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
           margin: const EdgeInsets.only(top: 6),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           decoration: BoxDecoration(
-            color: on ? c.withValues(alpha: 0.10) : cSurface,
+            color: on ? c.withValues(alpha: 0.12) : cSurface,
             border: Border.all(
               color: on ? c : Colors.transparent,
               width: 1.2,
@@ -3644,13 +4323,27 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      t.name,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: cText,
-                      ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: c,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          t.name,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: c,
+                          ),
+                        ),
+                      ],
                     ),
                     Text(
                       t.name == 'Impas'
@@ -3666,12 +4359,230 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                 style: TextStyle(
                   fontSize: 14.5,
                   fontWeight: FontWeight.w700,
-                  color: on ? c : cText,
+                  color: c,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
             ],
           ),
+        ),
+      );
+    }
+
+    // v-TargetProfit: baris target profit -- bar geser + nilai bebas (% / Rp) +
+    // popup pengaturan batas. Mengikuti Auto seperti tingkat saran lainnya.
+    Widget targetRow() {
+      final on = _sellAuto && _autoTier == 'Target';
+      final raw = _tpPrice(modal, extra, cfg);
+      final price = raw == null ? null : roundUp(raw);
+      final pf = price == null ? null : _profitAt(price, modal, extra, cfg);
+      final mg = (price != null && price > 0 && pf != null)
+          ? pf * 100 / price
+          : null;
+      final maxV = _tpMaxNow;
+      final cur = _tpValue.clamp(0.0, maxV).toDouble();
+      String n1(double v) =>
+          v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1);
+
+      void activate() {
+        _autoTier = 'Target';
+        _sellAuto = true;
+      }
+
+      void switchUnit(bool toPct) {
+        if (toPct == _tpPct) return;
+        String t;
+        if (pf != null && pf > 0 && (modal + extra) > 0) {
+          t = toPct
+              ? n1(_tpMargin ? (mg ?? 0) : pf / (modal + extra) * 100)
+              : '${pf.round()}';
+        } else {
+          t = toPct ? '50' : '5000';
+        }
+        setState(() {
+          _tpPct = toPct;
+          _tp.text = toPct ? t : rpGroup(t);
+          activate();
+        });
+        _autoSave();
+      }
+
+      final sub = (price == null || pf == null)
+          ? (_tpValue <= 0
+                ? 'isi target profit di bawah'
+                : 'target tidak tercapai dengan biaya aktif')
+          : 'untung ${_rp(pf)} · margin ${_fmtPct(mg ?? 0)}';
+
+      return Container(
+        margin: const EdgeInsets.only(top: 6),
+        padding: const EdgeInsets.fromLTRB(12, 9, 12, 8),
+        decoration: BoxDecoration(
+          color: on ? accent.withValues(alpha: 0.10) : cSurface,
+          border: Border.all(
+            color: on ? accent : Colors.transparent,
+            width: 1.2,
+          ),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () {
+                setState(() {
+                  if (on) {
+                    _sellAuto = false;
+                  } else {
+                    activate();
+                    if (price != null) _sell.text = '${price.round()}';
+                  }
+                });
+                _autoSave();
+              },
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Target profit',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: cText,
+                          ),
+                        ),
+                        Text(
+                          sub,
+                          style: TextStyle(fontSize: 11, color: cMute),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Text(
+                    price == null ? '-' : _rp(price),
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                      color: on ? accent : cText,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                SizedBox(
+                  width: 128,
+                  height: 34,
+                  child: TextField(
+                    controller: _tp,
+                    onChanged: (_) {
+                      setState(activate);
+                      _autoSave();
+                    },
+                    keyboardType: TextInputType.numberWithOptions(
+                      decimal: _tpPct,
+                    ),
+                    inputFormatters: _tpPct
+                        ? [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))]
+                        : const [RpFormatter()],
+                    cursorColor: accent,
+                    style: TextStyle(fontSize: 14, color: cText),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      filled: true,
+                      fillColor: cSurface2,
+                      prefixText: _tpPct ? null : 'Rp ',
+                      suffixText: _tpPct
+                          ? (_tpMargin ? '% margin' : '% modal')
+                          : null,
+                      prefixStyle: TextStyle(fontSize: 14, color: cSub),
+                      suffixStyle: TextStyle(fontSize: 12, color: cSub),
+                      hintText: '0',
+                      hintStyle: TextStyle(fontSize: 14, color: cMute),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: accent, width: 1.5),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 92,
+                  child: _SegControl(
+                    labels: const ['%', 'Rp'],
+                    index: _tpPct ? 0 : 1,
+                    onChanged: (i) => switchUnit(i == 0),
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: 'Pengaturan target profit',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  icon: Image.asset(
+                    'assets/images/setting.png',
+                    width: 24,
+                    height: 24,
+                    filterQuality: FilterQuality.high,
+                    errorBuilder: (_, __, ___) => Icon(
+                      CupertinoIcons.slider_horizontal_3,
+                      size: 18,
+                      color: cSub,
+                    ),
+                  ),
+                  onPressed: _openTpSettings,
+                ),
+              ],
+            ),
+            CupertinoSlider(
+              value: cur,
+              min: 0,
+              max: maxV,
+              activeColor: accent,
+              onChanged: (nv) {
+                final v = _tpPct ? nv.roundToDouble() : (nv / 100).round() * 100.0;
+                // nilai belum berubah (geseran sub-langkah) -> tidak perlu hitung ulang
+                if (v == _tpValue && _sellAuto && _autoTier == 'Target') return;
+                _tp.text = _tpPct ? '${v.round()}' : rpGroup('${v.round()}');
+                // hitung harga sekali di sini, supaya build tidak perlu rebuild kedua
+                final r = _tpPrice(modal, extra, cfg);
+                setState(() {
+                  activate();
+                  if (r != null) _sell.text = '${((r / 100).ceil() * 100.0).round()}';
+                });
+                _autoSave();
+              },
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('0', style: TextStyle(fontSize: 10.5, color: cMute)),
+                  Text(
+                    'Batas ${_tpPct ? '${n1(maxV)}%' : _rp(maxV)}',
+                    style: TextStyle(fontSize: 10.5, color: cMute),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       );
     }
@@ -3689,8 +4600,24 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
           Row(
             children: [
               Expanded(
-                child: Row(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    setState(() => _sugOpen = !_sugOpen);
+                    _savePrefs();
+                  },
+                  child: Row(
                   children: [
+                    AnimatedRotation(
+                      turns: _sugOpen ? 0.25 : 0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Icon(
+                        CupertinoIcons.chevron_right,
+                        size: 14,
+                        color: cSub,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     Text(
                       'SARAN HARGA JUAL',
                       style: TextStyle(
@@ -3724,6 +4651,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                     ),
                   ],
                 ),
+                ),
               ),
               _IosTip(
                 title: 'Saran harga jual',
@@ -3742,22 +4670,172 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
               ),
             ],
           ),
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              cname == null
-                  ? 'Pilih kategori agar target margin pas · ketuk untuk Auto'
-                  : '${prof.label} · $cname · ketuk untuk Auto, ketuk lagi untuk mematikan',
-              style: TextStyle(fontSize: 11, color: cMute),
-            ),
+          // Ketuk judul / tanda > untuk sembunyikan atau tampilkan daftar saran harga.
+          AnimatedSize(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOut,
+            alignment: Alignment.topCenter,
+            child: _sugOpen
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          cname == null
+                              ? 'Pilih kategori agar target margin pas · ketuk untuk Auto'
+                              : '${prof.label} · $cname · ketuk untuk Auto, ketuk lagi untuk mematikan',
+                          style: TextStyle(fontSize: 11, color: cMute),
+                        ),
+                      ),
+                      for (var i = 0; i < tiers.length; i++) row(i),
+                    ],
+                  )
+                : const SizedBox(width: double.infinity),
           ),
-          for (var i = 0; i < tiers.length; i++) row(i),
+          targetRow(),
         ],
       ),
     );
   }
 
   // ---------- gerbang kategori: halaman 2-4 buram sampai kategori dipilih ----------
+  /// Simpan hasil hitung saat ini ke daftar produk (fitur "Simpan hasil hitung").
+  Future<void> _simpanProduk() async {
+    final nama = _produkNama.text.trim();
+    final modal = _num(_modal.text).toDouble();
+    final sell = _num(_sell.text).toDouble();
+    if (nama.isEmpty) {
+      _notice('Nama produk kosong', 'Isi nama produk dulu sebelum menyimpan.');
+      return;
+    }
+    if (_cat == null) {
+      _notice(
+        'Kategori belum dipilih',
+        'Pilih kategori produk pada "Biaya admin (wajib)" dulu.',
+      );
+      return;
+    }
+    if (modal <= 0) {
+      _notice('Modal belum diisi', 'Isi harga modal / HPP dulu.');
+      return;
+    }
+    if (sell <= 0) {
+      _notice('Harga jual belum diisi', 'Isi harga jual dulu.');
+      return;
+    }
+
+    final extra = _num(_extra.text).toDouble();
+    final cfg = _cfg;
+    final sellerLines = _sellerLines(sell, cfg);
+    final net = max(sell - _sumFees(sellerLines), 0.0);
+    final lines = _computeFees(net, cfg);
+    final total = _sumFees(lines);
+    final profit = net - total - extra - modal;
+
+    // Semua biaya yang aktif / terisi dicatat: admin, proses pesanan, Gratis
+    // Ongkir / Promo Iklan, biaya layanan (program opsional), biaya tambahan
+    // platform, affiliasi, pajak, voucher & subsidi seller, dan biaya lain.
+    double adminRp = 0;
+    double adminPct = 0;
+    var gotPct = false;
+    final biaya = <FeeItem>[];
+    for (final l in lines) {
+      final isAdmin = l.label.startsWith('Biaya admin');
+      if (isAdmin) {
+        adminRp += l.amount;
+        if (!gotPct) {
+          adminPct = l.rate?.pct ?? 0;
+          gotPct = true;
+        }
+      }
+      String nama = l.label;
+      if (l.group == _gGo) {
+        nama = '${l.promo ? 'Promo Iklan' : 'Gratis Ongkir XTRA'} (${l.label})';
+      }
+      biaya.add(
+        FeeItem(
+          label: nama,
+          group: l.group,
+          amount: l.amount,
+          tag: l.tag,
+          admin: isAdmin,
+        ),
+      );
+    }
+    for (final l in sellerLines) {
+      biaya.add(
+        FeeItem(
+          label: 'Voucher/Subsidi: ${l.label}',
+          group: l.group,
+          amount: l.amount,
+          tag: l.tag,
+        ),
+      );
+    }
+    if (extra > 0) {
+      biaya.add(
+        FeeItem(label: 'Biaya lain per pcs', group: 'Biaya Lain', amount: extra),
+      );
+    }
+
+    // Harga coret (sama dengan kartu Harga coret di layar).
+    final saran = saranCoretKategori(_labelCoret());
+    final efektif = _coret.manual ? _coret.diskon : (saran?.pct ?? 0);
+    final cr = hitungCoret(_coret, sell, efektif);
+
+    // Kategori untuk Excel: "100901-Perawatan & Kecantikan/Perawatan Wajah/Sunscreen Wajah"
+    final cat = _cat!;
+    final jalur = [
+      for (final p in cat.group.split('›'))
+        if (p.trim().isNotEmpty) p.trim(),
+      cat.name.trim(),
+    ].join('/');
+    final kategoriExcel = cat.kode.isEmpty ? jalur : '${cat.kode}-$jalur';
+
+    final entry = ProductEntry(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      nama: nama,
+      marketplace: 'Shopee',
+      kategori: kategoriExcel,
+      kodeKategori: cat.kode,
+      tipeToko: _mall ? 'Mall' : (_star ? 'Star / Star+' : 'Non-Star'),
+      modal: modal,
+      adminPct: adminPct,
+      adminRp: adminRp,
+      biaya: biaya,
+      totalBiayaPlatform: total,
+      hargaJual: sell,
+      hargaCoret: cr.coret,
+      diskonPct: cr.diskon,
+      laba: profit,
+      margin: sell > 0 ? profit * 100 / sell : 0,
+      tanggal: DateTime.now(),
+    );
+
+    final updated = await ProductLogStore.of('Shopee').simpan(entry);
+    if (!mounted) return;
+    _produkNama.clear();
+    setState(() {});
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            updated
+                ? 'Produk "$nama" diperbarui di daftar'
+                : 'Produk "$nama" tersimpan',
+          ),
+          action: SnackBarAction(
+            label: 'Lihat',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const ProductLogPage(marketplace: 'Shopee')),
+            ),
+          ),
+        ),
+      );
+  }
+
   void _askCategory() {
     showCupertinoDialog<void>(
       context: context,
@@ -3830,8 +4908,13 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     final start = _pctIn(_aff.text);
     // Popover menempel di tombol Affiliasi (bukan dialog di tengah layar).
     final box = _affKey.currentContext?.findRenderObject() as RenderBox?;
+    final navBox = Navigator.of(context, rootNavigator: true).context
+        .findRenderObject();
+    final origin = (navBox is RenderBox && navBox.hasSize)
+        ? navBox.localToGlobal(Offset.zero)
+        : Offset.zero;
     final anchor = (box != null && box.hasSize)
-        ? box.localToGlobal(Offset.zero) & box.size
+        ? (box.localToGlobal(Offset.zero) & box.size).shift(-origin)
         : null;
     showGeneralDialog<void>(
       context: context,
@@ -3884,6 +4967,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
   @override
   Widget build(BuildContext context) {
     syncPalette(context);
+    if (_emb) _sellAuto = false; // harga jual bersama: tidak ada mode Auto
     final modal = _num(_modal.text) > 0 ? _num(_modal.text).toDouble() : null;
     final sell = _num(_sell.text).toDouble();
     final extra = _num(_extra.text).toDouble();
@@ -3912,9 +4996,9 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         : null;
     if (defSell != null) {
       final t = defSell.ceil().toString();
-      if (_sell.text != t) {
+      if (rpDigits(_sell.text) != t) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _sellAuto && _sell.text != t)
+          if (mounted && _sellAuto && rpDigits(_sell.text) != t)
             setState(() => _sell.text = t);
         });
       }
@@ -3931,9 +5015,42 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
     final wide2 = scr.width >= 760; // 2 kolom: input · (analisis ROAS + hasil)
 
     // ----- kolom input -----
-    final inputsA0 = Column(
+    // Bagian atas (modal, harga jual, saran harga, target profit)
+    final Widget prosesField = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [_lockedField('Biaya proses pesanan', _procText),
+                  _hint(
+                    _db.opt.proses == null
+                        ? 'Tidak ada di data "biaya wajib"'
+                        : 'Terkunci · mengikuti data "biaya wajib"',
+                  )],
+    );
+    final Widget affField = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [_field(
+                    'Affiliasi',
+                    _aff,
+                    suffix: '%',
+                    hint: '0',
+                    decimal: true,
+                    onEdit: _savePrefs,
+                  ),
+                  _hint(
+                    sell > 0 && _pctIn(_aff.text) > 0
+                        ? '= ${_rp(sell * _pctIn(_aff.text) / 100)} per pcs'
+                        : 'Komisi affiliasi dari harga jual',
+                  )],
+    );
+    final inputsTop = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        ProductSaveCard(
+          marketplace: 'Shopee',
+          nama: _produkNama,
+          warna: _kShopeeOrange,
+          onSimpan: _simpanProduk,
+        ),
+        const SizedBox(height: 12),
         _field(
           'Harga modal / HPP per pcs',
           _modal,
@@ -3958,12 +5075,7 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                     },
                   ),
                   const SizedBox(height: 12),
-                  _lockedField('Biaya proses pesanan', _procText),
-                  _hint(
-                    _db.opt.proses == null
-                        ? 'Tidak ada di data "biaya wajib"'
-                        : 'Terkunci · mengikuti data "biaya wajib"',
-                  ),
+                  prosesField,
                 ],
               ),
             ),
@@ -3979,26 +5091,16 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                     onEdit: _autoSave,
                   ),
                   const SizedBox(height: 12),
-                  _field(
-                    'Affiliasi',
-                    _aff,
-                    suffix: '%',
-                    hint: '0',
-                    decimal: true,
-                    onEdit: _savePrefs,
-                  ),
-                  _hint(
-                    sell > 0 && _pctIn(_aff.text) > 0
-                        ? '= ${_rp(sell * _pctIn(_aff.text) / 100)} per pcs'
-                        : 'Komisi affiliasi dari harga jual',
-                  ),
+                  affField,
                 ],
               ),
             ),
           ],
         ),
+        // Ukuran (berat + dimensi) tepat di atas Saran Harga Jual.
+        const SizedBox(height: 12),
+        _panelUkuran(),
         if (modal != null) ...[
-          const SizedBox(height: 12),
           _priceSuggestions(
             modal: modal,
             extra: extra,
@@ -4007,28 +5109,65 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
             minSell: minSell,
           ),
         ],
-        const SizedBox(height: 16),
+      ],
+    );
+
+    // Status toko / biaya admin + kategori
+    final statusHead = <Widget>[
         _sec('1', 'Biaya admin (wajib)'),
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
           children: [
             _choice(
-              'Non-Star / Star / Star+',
-              !_mall,
-              () => _set(() => _mall = false),
+              'Non-Star',
+              !_mall && !_star,
+              () => _set(() {
+                _mall = false;
+                _star = false;
+              }),
             ),
-            const SizedBox(width: 6),
+            _choice(
+              'Star / Star+',
+              !_mall && _star,
+              () => _set(() {
+                _mall = false;
+                _star = true;
+              }),
+            ),
             _choice('Mall', _mall, () => _set(() => _mall = true)),
           ],
         ),
+    ];
+    final statusCat = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ...statusHead,
         const SizedBox(height: 10),
         _catBlock(),
       ],
     );
 
+    // Susunan lama (1 kolom / 2 kolom): input di atas, lalu status toko & kategori
+    final inputsA0 = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [inputsTop, const SizedBox(height: 16), statusCat],
+    );
+
     final inputsB0 = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _sec('2', 'Program & biaya tambahan'),
+        _sec('2', 'Harga coret (markup diskon)'),
+        HargaCoretCard(
+          state: _coret,
+          brand: 'Shopee',
+          warna: _kShopeeOrange, // warna brand
+          sell: sell,
+          kategori: _labelCoret(),
+          onChanged: () => setState(() {}),
+        ),
+        const SizedBox(height: 18),
+        _sec('3', 'Program & biaya tambahan'),
         _programGrid(net, sell),
       ],
     );
@@ -4049,8 +5188,56 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       ),
       child: c,
     );
+    // Mode Bandingkan: hanya bagian per-brand (modal, harga jual, biaya lain
+    // dan affiliasi ada di panel Harga milik layar Bandingkan).
+    // Mode Bandingkan: layar ini tidak menggambar apa pun sendiri. Tiap
+    // bagiannya diserahkan ke layar Bandingkan (kiri: kategori & status
+    // toko, tengah: harga, saran harga jual, program & biaya tambahan).
+    // Layar ini tetap terpasang supaya hitungannya hidup.
+    if (_emb) {
+      widget.embed!.bagian = CmpBagian(
+        cari: _catBlock(daftar: false),
+        status: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: statusHead.skip(1).toList(),
+        ),
+        daftar: _catBlock(cari: false),
+        proses: prosesField,
+        aff: affField,
+        saran: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _panelUkuran(), // ukuran (berat + dimensi) di atas Saran Harga Jual
+            modal != null
+                ? _priceSuggestions(
+                    modal: modal,
+                    extra: extra,
+                    cfg: cfg,
+                    sell: sell,
+                    minSell: minSell,
+                  )
+                : _hint('Isi harga modal untuk melihat saran harga jual.'),
+          ],
+        ),
+        opsional: _gate(_programGrid(net, sell), locked: locked),
+      );
+      return const SizedBox.shrink();
+    }
     final inputsA = card(inputsA0);
     final inputsB = card(inputsB0);
+    // 3 & 4 kolom: kolom kiri = status toko & kategori; kolom tengah = input + saran harga
+    // + program. Input tetap bisa diisi sebelum kategori dipilih, hanya program yang digembok.
+    final inputsAw = card(statusCat);
+    final inputsBw = card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          inputsTop,
+          const SizedBox(height: 18),
+          _gate(inputsB0, locked: locked),
+        ],
+      ),
+    );
 
     // ----- kolom hasil -----
     final result = Column(
@@ -4065,10 +5252,19 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: (sell > 0 ? profitColor : accent).withValues(alpha: 0.10),
+              color: cSurface,
               borderRadius: BorderRadius.circular(12),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x0F000000),
+                  blurRadius: 12,
+                  offset: Offset(0, 2),
+                ),
+              ],
             ),
-            child: Column(
+            child: LayoutBuilder(
+              builder: (_, bc) {
+                final left = Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
@@ -4095,6 +5291,24 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
                     style: TextStyle(fontSize: 12.5, color: cSub),
                   ),
               ],
+            );
+                if (sell <= 0) return left;
+                final detail = _platformFeeMini(lines, sell);
+                if (bc.maxWidth >= 380) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: left),
+                      const SizedBox(width: 14),
+                      SizedBox(width: 190, child: detail),
+                    ],
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [left, const SizedBox(height: 12), detail],
+                );
+              },
             ),
           ),
           const SizedBox(height: 14),
@@ -4147,16 +5361,23 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
             ),
           );
 
+    // Simpan aksi terbaru untuk tombol Affiliasi di title bar.
+    _affTap = () => _openAffiliate(sell, net, modal, extra, cfg);
+    _ensureTitleBtn();
+    _titleBack.ensure(this);
+
     final header = Container(
       color: cSurface,
       padding: const EdgeInsets.fromLTRB(12, 10, 14, 10),
       child: Row(
         children: [
-          IconButton(
-            tooltip: 'Kembali',
-            icon: Icon(Icons.arrow_back, color: cSub),
-            onPressed: () => Navigator.pop(context),
-          ),
+          // Desktop: panah kembali ada di title bar (kiri), bukan di sini.
+          if (!titleBackDesktop)
+            IconButton(
+              tooltip: 'Kembali',
+              icon: Icon(Icons.arrow_back, color: cSub),
+              onPressed: () => Navigator.pop(context),
+            ),
           const _CalcLogo(size: 36),
           const SizedBox(width: 12),
           Expanded(
@@ -4179,6 +5400,11 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
               ],
             ),
           ),
+          if (!(Platform.isWindows || Platform.isLinux || Platform.isMacOS)) ...[
+            const AlatMenuButton(),
+            const SizedBox(width: 8),
+          ],
+          if (!(Platform.isWindows || Platform.isLinux || Platform.isMacOS))
           Padding(
             padding: const EdgeInsets.only(right: 4),
             child: Material(
@@ -4243,9 +5469,9 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       body = Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(flex: 9, child: scroll(inputsA)),
+          Expanded(flex: 9, child: scroll(inputsAw)),
           VerticalDivider(width: 1, color: cLine),
-          Expanded(flex: 9, child: scroll(inputsB, lock: true)),
+          Expanded(flex: 9, child: scroll(inputsBw)),
           VerticalDivider(width: 1, color: cLine),
           Expanded(flex: 9, child: scroll(analysis, bg: cSurface2, lock: true)),
           VerticalDivider(width: 1, color: cLine),
@@ -4256,9 +5482,9 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
       body = Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(flex: 9, child: scroll(inputsA)),
+          Expanded(flex: 9, child: scroll(inputsAw)),
           VerticalDivider(width: 1, color: cLine),
-          Expanded(flex: 9, child: scroll(inputsB, lock: true)),
+          Expanded(flex: 9, child: scroll(inputsBw)),
           VerticalDivider(width: 1, color: cLine),
           Expanded(
             flex: 10,
@@ -4334,10 +5560,63 @@ class _ShopeeCalculatorScreenState extends State<ShopeeCalculatorScreen> {
         body: SafeArea(
           child: Column(
             children: [
-              header,
-              Divider(height: 1, color: cLine),
+              // Desktop: judul & logo dihilangkan (panah kembali, Alat dan
+              // Affiliasi sudah ada di title bar) supaya isi halaman naik.
+              if (!titleBackDesktop) ...[
+                header,
+                Divider(height: 1, color: cLine),
+              ],
               Expanded(child: body),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Tombol teks putih (tanpa ikon) untuk title bar, gaya sama dengan tombol
+/// jendela lainnya (hover = latar putih transparan).
+class _TitleTextButton extends StatefulWidget {
+  const _TitleTextButton({super.key, required this.label, required this.onTap});
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  State<_TitleTextButton> createState() => _TitleTextButtonState();
+}
+
+class _TitleTextButtonState extends State<_TitleTextButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: _hover
+                ? Colors.white.withValues(alpha: 0.16)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Text(
+            widget.label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.2,
+            ),
           ),
         ),
       ),
@@ -4453,15 +5732,29 @@ class _IosTipState extends State<_IosTip> {
   Timer? _hoverTimer;
   bool _sticky = false; // dibuka lewat ketuk -> tetap terbuka sampai ketuk lagi
 
+  @override
+  void initState() {
+    super.initState();
+    PopoverTunggal.aktif.addListener(_cekAktif);
+  }
+
+  /// Popover lain (mis. menu Info biaya) dibuka -> yang ini menutup diri (hanya satu aktif).
+  void _cekAktif() {
+    final v = PopoverTunggal.aktif.value;
+    if (_entry != null && !identical(v, this)) _hide();
+  }
+
   void _hide() {
     _hoverTimer?.cancel();
     _sticky = false;
     _entry?.remove();
     _entry = null;
+    PopoverTunggal.lepas(this);
   }
 
   @override
   void dispose() {
+    PopoverTunggal.aktif.removeListener(_cekAktif);
     _hide();
     super.dispose();
   }
@@ -4646,10 +5939,21 @@ class _IosTipState extends State<_IosTip> {
   void _show({bool sticky = true}) {
     if (_entry != null) return _hide();
     _sticky = sticky;
+    // Title bar ada di luar Navigator → tidak punya Overlay; pakai milik Navigator.
+    final rootOv = Overlay.maybeOf(context, rootOverlay: true);
+    final overlay = rootOv ?? appNavKey.currentState?.overlay;
+    if (overlay == null) return;
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
     if (box == null) return;
-    final o = box.localToGlobal(Offset.zero);
-    final scr = MediaQuery.sizeOf(context);
+    var o = box.localToGlobal(Offset.zero);
+    var scr = MediaQuery.sizeOf(context);
+    final ovBox = rootOv == null
+        ? overlay.context.findRenderObject() as RenderBox?
+        : null;
+    if (ovBox != null && ovBox.hasSize) {
+      o = box.localToGlobal(Offset.zero, ancestor: ovBox);
+      scr = ovBox.size;
+    }
     const w = _kTipW;
     final cx = o.dx + box.size.width / 2;
     final left = (cx - w / 2)
@@ -4790,7 +6094,8 @@ class _IosTipState extends State<_IosTip> {
         ],
       ),
     );
-    Overlay.of(context, rootOverlay: true).insert(_entry!);
+    overlay.insert(_entry!);
+    PopoverTunggal.buka(this);
   }
 
   void _onTap() {
@@ -4941,6 +6246,683 @@ class _TipShadow extends CustomPainter {
 }
 
 /// Kontrol segmen gaya iOS (2+ pilihan).
+// ============================================================================
+// HALAMAN TAMBAH / UBAH BIAYA KUSTOM (platform & seller dipisah)
+// ============================================================================
+/// Popup bergaya iOS (bukan layar penuh). Biaya platform dan biaya seller punya halaman
+/// sendiri (warna, judul, dan penjelasan berbeda; tanpa pilihan "Kelompok")
+/// supaya pengguna tidak salah memasukkan biaya ke kelompok yang keliru.
+class _CustomFeePage extends StatefulWidget {
+  const _CustomFeePage({required this.seller, required this.base, this.fee});
+  final bool seller;
+
+  /// Dasar hitung pratinjau: harga jual (seller) / harga setelah diskon (platform).
+  final double base;
+  final CustomFee? fee;
+
+  @override
+  State<_CustomFeePage> createState() => _CustomFeePageState();
+}
+
+class _CustomFeePageState extends State<_CustomFeePage> {
+  late final TextEditingController _name, _val, _cap;
+  late bool _pct;
+
+  bool get _seller => widget.seller;
+  bool get _editing => widget.fee != null;
+  Color get _tone => _seller ? accent : _kPlatformOrange;
+  Color get _toneText =>
+      isDark ? (Color.lerp(_tone, Colors.white, 0.4) ?? _tone) : _tone;
+
+  static String _numText(double v) =>
+      v == v.roundToDouble() ? '${v.toInt()}' : '$v';
+
+  @override
+  void initState() {
+    super.initState();
+    final f = widget.fee;
+    _name = TextEditingController(text: f?.name ?? '');
+    _val = TextEditingController(
+      text: f == null
+          ? ''
+          : (f.pct ? _numText(f.value) : rpGroup('${f.value.round()}')),
+    );
+    _cap = TextEditingController(
+      text: f?.cap == null ? '' : rpGroup('${f!.cap!.round()}'),
+    );
+    _pct = f?.pct ?? true;
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _val.dispose();
+    _cap.dispose();
+    super.dispose();
+  }
+
+  double get _v => _pct
+      ? (double.tryParse(_val.text.replaceAll(',', '.')) ?? 0)
+      : (double.tryParse(rpDigits(_val.text)) ?? 0);
+  double? get _capV {
+    final c = int.tryParse(_cap.text.replaceAll(RegExp(r'[^0-9]'), ''));
+    return (_pct && c != null && c > 0) ? c.toDouble() : null;
+  }
+
+  bool get _ok => _name.text.trim().isNotEmpty && _v > 0 && (!_pct || _v <= 100);
+
+  CustomFee _build() => CustomFee(
+    id: widget.fee?.id ?? '${DateTime.now().microsecondsSinceEpoch}',
+    name: _name.text.trim(),
+    seller: _seller,
+    pct: _pct,
+    value: _v,
+    cap: _capV,
+    on: widget.fee?.on ?? true,
+  );
+
+  void _save() {
+    if (!_ok) return;
+    Navigator.pop(context, _build());
+  }
+
+  // ---------- potongan UI ----------
+  Widget _caption(String t) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 20, 16, 6),
+    child: Text(
+      t.toUpperCase(),
+      style: TextStyle(
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0.5,
+        color: cSub,
+      ),
+    ),
+  );
+
+  Widget _footnote(String t) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+    child: Text(t, style: TextStyle(fontSize: 11.5, height: 1.35, color: cMute)),
+  );
+
+  Widget _group(List<Widget> rows) => Container(
+    decoration: BoxDecoration(
+      color: cSurface,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: cLine.withValues(alpha: 0.6)),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < rows.length; i++) ...[
+          if (i > 0)
+            Divider(
+              height: 0.5,
+              thickness: 0.5,
+              indent: 16,
+              color: cLine.withValues(alpha: 0.9),
+            ),
+          rows[i],
+        ],
+      ],
+    ),
+  );
+
+  Widget _fieldRow({
+    required String label,
+    required TextEditingController c,
+    String? hint,
+    String? prefix,
+    String? suffix,
+    bool text = false,
+    bool dec = false,
+    bool rp = false,
+    bool autofocus = false,
+  }) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16),
+    child: SizedBox(
+      height: 48,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 128,
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 14.5, color: cText),
+            ),
+          ),
+          Expanded(
+            child: TextField(
+              controller: c,
+              autofocus: autofocus,
+              onChanged: (_) => setState(() {}),
+              textInputAction: TextInputAction.next,
+              keyboardType: text
+                  ? TextInputType.text
+                  : TextInputType.numberWithOptions(decimal: dec),
+              inputFormatters: text
+                  ? null
+                  : rp
+                  ? const [RpFormatter()]
+                  : [
+                      FilteringTextInputFormatter.allow(
+                        RegExp(dec ? r'[0-9.,]' : r'[0-9]'),
+                      ),
+                    ],
+              cursorColor: _tone,
+              style: TextStyle(fontSize: 15, color: cText),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                prefixText: prefix,
+                suffixText: suffix,
+                prefixStyle: TextStyle(fontSize: 15, color: cSub),
+                suffixStyle: TextStyle(fontSize: 15, color: cSub),
+                hintText: hint,
+                hintStyle: TextStyle(fontSize: 15, color: cMute),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _previewRow(String l, String r, {Color? color, bool bold = false}) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(l, style: TextStyle(fontSize: 13.5, color: cSub)),
+            ),
+            Text(
+              r,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
+                color: color ?? cText,
+              ),
+            ),
+          ],
+        ),
+      );
+
+  Widget _preview() {
+    final base = widget.base;
+    final amt = (_ok && base > 0) ? min(_build().rate.of(base), base) : null;
+    return _group([
+      _previewRow(
+        _seller ? 'Dihitung dari harga jual' : 'Dihitung dari harga setelah diskon',
+        base > 0 ? _rp(base) : '-',
+      ),
+      _previewRow(
+        'Biaya per pcs',
+        amt == null ? '-' : '-${_rp(amt)}',
+        color: amt == null ? cMute : _toneText,
+        bold: true,
+      ),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final kind = _seller ? 'seller' : 'platform';
+    final canSave = _ok;
+
+    final topBar = Padding(
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 0),
+      child: SizedBox(
+        height: 44,
+        child: Row(
+          children: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              style: TextButton.styleFrom(
+                foregroundColor: _toneText,
+                textStyle: const TextStyle(fontSize: 16),
+              ),
+              child: const Text('Batal'),
+            ),
+            const Expanded(child: SizedBox()),
+            TextButton(
+              onPressed: canSave ? _save : null,
+              style: TextButton.styleFrom(
+                foregroundColor: _toneText,
+                disabledForegroundColor: cMute,
+                textStyle: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              child: const Text('Simpan'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final hero = Padding(
+      padding: const EdgeInsets.fromLTRB(4, 12, 4, 0),
+      child: Row(
+        children: [
+          Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: _tone.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(13),
+            ),
+            child: Icon(
+              _seller ? CupertinoIcons.tag_fill : CupertinoIcons.shopping_cart,
+              size: 24,
+              color: _toneText,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _editing ? 'Ubah biaya $kind' : 'Tambah biaya $kind',
+                  style: TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.4,
+                    color: cText,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _seller ? 'Ditanggung oleh seller' : 'Dipotong oleh platform',
+                  style: TextStyle(fontSize: 13, color: _toneText),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+
+    final info = Container(
+      margin: const EdgeInsets.only(top: 14),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: _tone.withValues(alpha: isDark ? 0.16 : 0.10),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(
+        _seller
+            ? 'Cocok untuk voucher toko, subsidi, atau diskon dari seller. '
+                  'Masuk ke "Voucher & Subsidi" dan mengurangi harga jual.'
+            : 'Biaya dari platform di luar daftar biaya standar. Masuk ke '
+                  '"Biaya Promosi" dan dihitung dari harga setelah diskon seller.',
+        style: TextStyle(fontSize: 12.5, height: 1.4, color: cSub),
+      ),
+    );
+
+    return Dialog(
+      backgroundColor: cBg,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            topBar,
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                children: [
+                  hero,
+                  info,
+                  _caption('Nama biaya'),
+                  _group([
+                    _fieldRow(
+                      label: 'Nama',
+                      c: _name,
+                      text: true,
+                      autofocus: !_editing,
+                      hint: _seller
+                          ? 'mis. Voucher toko'
+                          : 'mis. Biaya program platform',
+                    ),
+                  ]),
+                  _caption('Nilai biaya'),
+                  _group([
+                    Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: _SegControl(
+                        labels: const ['Persen (%)', 'Rupiah (Rp)'],
+                        index: _pct ? 0 : 1,
+                        onChanged: (i) => setState(() {
+                          _pct = i == 0;
+                          // % boleh desimal; Rp bulat + titik ribuan.
+                          _val.text = _pct
+                              ? rpDigits(_val.text)
+                              : rpGroup(_val.text.split(RegExp(r'[.,]')).first);
+                        }),
+                      ),
+                    ),
+                    _fieldRow(
+                      label: _pct ? 'Nilai' : 'Nominal',
+                      c: _val,
+                      dec: _pct,
+                      rp: !_pct,
+                      hint: '0',
+                      prefix: _pct ? null : 'Rp ',
+                      suffix: _pct ? '%' : null,
+                    ),
+                    if (_pct)
+                      _fieldRow(
+                        label: 'Maksimal',
+                        c: _cap,
+                        hint: 'Tanpa batas',
+                        prefix: 'Rp ',
+                        rp: true,
+                      ),
+                  ]),
+                  if (_pct)
+                    _footnote(
+                      'Batas maksimal membatasi potongan per pcs. '
+                      'Kosongkan bila tanpa batas.',
+                    ),
+                  _caption('Pratinjau'),
+                  _preview(),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// POPUP PENGATURAN TARGET PROFIT (gaya iOS)
+// ============================================================================
+class _TpSettings {
+  const _TpSettings(this.margin, this.maxPct, this.maxRp);
+  final bool margin;
+  final double maxPct, maxRp;
+}
+
+/// Popup iOS: basis persen (dari modal / margin harga jual) dan batas panjang
+/// slider target profit (% dan Rp) yang bebas diatur, mis. 1000% atau lebih.
+class _TpSettingsDialog extends StatefulWidget {
+  const _TpSettingsDialog({
+    required this.margin,
+    required this.maxPct,
+    required this.maxRp,
+  });
+  final bool margin;
+  final double maxPct, maxRp;
+
+  @override
+  State<_TpSettingsDialog> createState() => _TpSettingsDialogState();
+}
+
+class _TpSettingsDialogState extends State<_TpSettingsDialog> {
+  late bool _margin;
+  late final TextEditingController _mp, _mr;
+
+  static String _n(double v) =>
+      v == v.roundToDouble() ? '${v.toInt()}' : '$v';
+
+  @override
+  void initState() {
+    super.initState();
+    _margin = widget.margin;
+    _mp = TextEditingController(text: _n(widget.maxPct));
+    _mr = TextEditingController(text: rpGroup(_n(widget.maxRp)));
+  }
+
+  @override
+  void dispose() {
+    _mp.dispose();
+    _mr.dispose();
+    super.dispose();
+  }
+
+  double get _pctV => double.tryParse(_mp.text.replaceAll(',', '.')) ?? 0;
+  double get _rpV =>
+      (int.tryParse(_mr.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+          .toDouble();
+  bool get _ok => _pctV >= 1 && _rpV >= 100;
+
+  void _save() {
+    if (!_ok) return;
+    Navigator.pop(context, _TpSettings(_margin, _pctV, _rpV));
+  }
+
+  void _reset() => setState(() {
+    _margin = false;
+    _mp.text = '500';
+    _mr.text = '100000';
+  });
+
+  Widget _caption(String t) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 18, 16, 6),
+    child: Text(
+      t.toUpperCase(),
+      style: TextStyle(
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0.5,
+        color: cSub,
+      ),
+    ),
+  );
+
+  Widget _footnote(String t) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+    child: Text(t, style: TextStyle(fontSize: 11.5, height: 1.35, color: cMute)),
+  );
+
+  Widget _group(List<Widget> rows) => Container(
+    decoration: BoxDecoration(
+      color: cSurface,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: cLine.withValues(alpha: 0.6)),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < rows.length; i++) ...[
+          if (i > 0)
+            Divider(
+              height: 0.5,
+              thickness: 0.5,
+              indent: 16,
+              color: cLine.withValues(alpha: 0.9),
+            ),
+          rows[i],
+        ],
+      ],
+    ),
+  );
+
+  Widget _fieldRow({
+    required String label,
+    required TextEditingController c,
+    String? prefix,
+    String? suffix,
+    bool dec = false,
+    bool rp = false,
+  }) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16),
+    child: SizedBox(
+      height: 48,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 128,
+            child: Text(label, style: TextStyle(fontSize: 14.5, color: cText)),
+          ),
+          Expanded(
+            child: TextField(
+              controller: c,
+              onChanged: (_) => setState(() {}),
+              keyboardType: TextInputType.numberWithOptions(decimal: dec),
+              inputFormatters: rp
+                  ? const [RpFormatter()]
+                  : [
+                      FilteringTextInputFormatter.allow(
+                        RegExp(dec ? r'[0-9.,]' : r'[0-9]'),
+                      ),
+                    ],
+              cursorColor: accent,
+              style: TextStyle(fontSize: 15, color: cText),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                prefixText: prefix,
+                suffixText: suffix,
+                prefixStyle: TextStyle(fontSize: 15, color: cSub),
+                suffixStyle: TextStyle(fontSize: 15, color: cSub),
+                hintText: '0',
+                hintStyle: TextStyle(fontSize: 15, color: cMute),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final topBar = Padding(
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 0),
+      child: SizedBox(
+        height: 44,
+        child: Row(
+          children: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              style: TextButton.styleFrom(
+                foregroundColor: accent,
+                textStyle: const TextStyle(fontSize: 16),
+              ),
+              child: const Text('Batal'),
+            ),
+            Expanded(
+              child: Text(
+                'Target profit',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: cText,
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: _ok ? _save : null,
+              style: TextButton.styleFrom(
+                foregroundColor: accent,
+                disabledForegroundColor: cMute,
+                textStyle: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              child: const Text('Simpan'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    return Dialog(
+      backgroundColor: cBg,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            topBar,
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+                children: [
+                  _caption('Arti persen (%)'),
+                  _group([
+                    Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: _SegControl(
+                        labels: const ['Dari modal', 'Margin harga jual'],
+                        index: _margin ? 1 : 0,
+                        onChanged: (i) => setState(() => _margin = i == 1),
+                      ),
+                    ),
+                  ]),
+                  _footnote(
+                    _margin
+                        ? 'Margin = profit ÷ harga jual, jadi selalu di bawah 100%. '
+                              'Slider otomatis dibatasi 99%.'
+                        : 'Profit sebagai persen dari modal + biaya lain. Contoh: '
+                              'modal Rp10.000 dengan target 100% = profit Rp10.000 per pcs. '
+                              'Boleh lebih dari 100%.',
+                  ),
+                  _caption('Batas slider'),
+                  _group([
+                    _fieldRow(
+                      label: 'Maks persen',
+                      c: _mp,
+                      suffix: '%',
+                      dec: true,
+                    ),
+                    _fieldRow(
+                      label: 'Maks rupiah',
+                      c: _mr,
+                      prefix: 'Rp ',
+                      rp: true,
+                    ),
+                  ]),
+                  _footnote(
+                    'Batas hanya mengatur panjang slider (mis. 1000% atau lebih). '
+                    'Angka di kotak target tetap bisa diketik melebihi batas.',
+                  ),
+                  const SizedBox(height: 10),
+                  Center(
+                    child: TextButton(
+                      onPressed: _reset,
+                      style: TextButton.styleFrom(foregroundColor: cSub),
+                      child: const Text('Kembalikan bawaan'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SegControl extends StatelessWidget {
   const _SegControl({
     required this.labels,
@@ -5771,7 +7753,8 @@ const Map<String, (String, String)> _kTipTexts = {
   ),
   'preOrder': (
     'Biaya layanan untuk produk pre-order (waktu kirim lebih lama dari biasa), dipotong otomatis '
-        'setelah pesanan selesai.',
+        'setelah pesanan selesai. Beberapa jenis produk dikecualikan (mis. handuk, jersey, '
+        'souvenir, buku tertentu) dan tidak dipotong; kalkulator mengenalinya dari kategori.',
     'Produk yang Anda jual berstatus pre-order.',
   ),
   'asuransi': (
@@ -5788,3 +7771,275 @@ const Map<String, (String, String)> _kTipTexts = {
     'Toko Anda dikenai pemotongan PPh 22 oleh Shopee sesuai status pajak toko.',
   ),
 };
+
+// ============================================================================
+// PERBANDINGAN: brand ini di layar "Bandingkan" (perbandingan.dart).
+// UI-nya adalah layar kalkulator ini sendiri dalam mode tertanam (embed):
+// status toko, kategori, saran harga jual, program & biaya tambahan. Modal,
+// harga jual, biaya lain dan affiliasi dipakai bersama; sisanya disimpan
+// sendiri oleh Bandingkan (file bandingkan_shopee.json).
+// ============================================================================
+class ShopeeCompare extends BrandCompare {
+  @override
+  String get id => 'shopee';
+  @override
+  String get nama => 'Shopee';
+  @override
+  Color get warna => const Color(0xFFEE4D2D);
+
+  @override
+  Widget editor(BuildContext context) =>
+      ShopeeCalculatorScreen(key: ValueKey('cmp-$id'), embed: embed);
+}
+
+// ============================================================================
+// HITUNG MASSAL: Shopee di layar "Hitung Massal" (hitung_massal.dart).
+// Memakai _computeFees / _sellerLines / _profitAt yang SAMA dengan kalkulator
+// satuan, jadi cap maksimal per biaya dan pembulatan rupiah identik.
+// Pengaturan per baris (status toko, program) datang dari kolom Excel, bukan
+// dari pengaturan tersimpan kalkulator satuan.
+// ============================================================================
+class ShopeeBulk extends BulkEngine {
+  final FeeDb _db = FeeDb.instance;
+  List<FeeCategory>? _src;
+  List<BulkCat> _kat = const [];
+
+  @override
+  String get id => 'shopee';
+  @override
+  String get nama => 'Shopee';
+
+  @override
+  Future<void> ensureLoaded() => _db.ensureLoaded();
+  @override
+  bool get ready => _db.ready;
+  @override
+  String? get error => _db.error;
+
+  static String _label(FeeCategory c) =>
+      c.group.isEmpty ? c.name : '${c.group} › ${c.name}';
+
+  @override
+  List<BulkCat> get kategori {
+    if (!identical(_src, _db.categories)) {
+      _src = _db.categories;
+      _kat = [
+        for (final c in _db.categories)
+          BulkCat(
+            label: _label(c),
+            nama: c.name,
+            alias: [if (c.kode.isNotEmpty) c.kode],
+          ),
+      ];
+    }
+    return _kat;
+  }
+
+  /// Jenis produk (label dari [kategori]) yang dikecualikan dari biaya pre-order Shopee.
+  /// Data dari tab "pre-order", sama dengan yang dipakai kalkulator satuan.
+  bool preOrderKecuali(String label, {String idKategori = ''}) {
+    try {
+      return _db.categories[cariKategori(label, id: idKategori)].preOrderKecuali;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Tarif biaya pre-order (%) dari data tarif, null bila tidak ada.
+  double? get tarifPreOrder => _db.opt.preOrder;
+
+  @override
+  List<String> get statusKode => const ['non_star', 'star', 'mall'];
+
+  @override
+  Map<String, String> get statusAlias => const {
+    'reguler': 'non_star',
+    'nonstar': 'non_star',
+    'biasa': 'non_star',
+    'star+': 'star',
+    'starplus': 'star',
+    'star_star+': 'star',
+    'shopee_mall': 'mall',
+  };
+
+
+  @override
+  List<BulkWajib> get wajib => const [
+    BulkWajib('Biaya admin kategori', 'Persen dari harga menurut kategori dan status toko (Non-Star, Star / Star+, Mall), sesuai data tarif Shopee.'),
+    BulkWajib('Biaya proses pesanan', 'Biaya tetap per pesanan, mengikuti data tarif Shopee.'),
+  ];
+
+  /// Tenor SPayLater yang benar-benar ada di data tarif (tab "progam opsional"),
+  /// urut kecil ke besar. Daftar program di bawah mengikuti ini, jadi pilihan
+  /// yang tidak ada di data (mis. 4 bulan) tidak muncul.
+  List<int> get _tenorSpay => (_db.opt.spayLater.keys.toList()..sort());
+
+  @override
+  List<BulkProgram> get program => [
+    BulkProgram('gratis_ongkir', 'Biaya layanan Gratis Ongkir XTRA. Ukuran biasa / khusus dibaca otomatis dari kolom berat.', label: 'Gratis Ongkir XTRA'),
+    BulkProgram('promo_iklan', 'Tarif lebih rendah bila beriklan; menggantikan tarif Gratis Ongkir XTRA.', label: 'Promo Iklan'),
+    BulkProgram('promo_xtra', 'Promo XTRA (tidak bisa bersamaan dengan Promo XTRA+).', grup: 'xtra', label: 'Promo XTRA'),
+    BulkProgram('promo_xtra_plus', 'Promo XTRA+ (tidak bisa bersamaan dengan Promo XTRA).', grup: 'xtra', label: 'Promo XTRA+'),
+    for (final t in _tenorSpay)
+      BulkProgram('spaylater_$t', 'SPayLater XTRA 0%, cicilan $t bulan.', grup: 'spaylater', label: 'SPayLater $t bulan'),
+    BulkProgram('live_xtra', 'Shopee Live XTRA.', label: 'Live XTRA'),
+    BulkProgram('video_xtra', 'Video XTRA.', label: 'Video XTRA'),
+    BulkProgram('preorder', 'Produk pre-order. Jenis produk tertentu dikecualikan otomatis (tidak dipotong).', label: 'Pre-order'),
+    BulkProgram('asuransi', 'Asuransi pengiriman.', label: 'Asuransi pengiriman'),
+    BulkProgram('hemat_ongkir', 'Program Hemat Biaya Kirim.', label: 'Hemat Biaya Kirim'),
+    BulkProgram('pph22', 'PPh 22.', label: 'PPh 22'),
+  ];
+
+  @override
+  String? get catatanProgram =>
+      'Gratis Ongkir XTRA: ukuran dibaca otomatis dari kolom berat (gram atau kg, '
+      'mis. 500, 500 g, 0,5 kg, 2 kilo). Berat 5 kg atau lebih = ukuran khusus '
+      '(kebijakan Shopee per 2 Mei 2026), di bawah itu = ukuran biasa. Dimensi '
+      '(> 60 cm atau ≥ 20.000 cm³) belum dibaca; berat kosong = ukuran biasa dan '
+      'baris diberi peringatan. Promo XTRA dan XTRA+ tidak bisa aktif bersamaan. '
+      'Pre-order: jenis produk yang dikecualikan Shopee (mis. handuk, jersey) tidak dipotong biaya '
+      'pre-order, dan barisnya diberi peringatan.';
+
+  /// Biaya tambahan dari pengaturan Hitung Massal (platform / seller).
+  List<CustomFee> _biaya(BulkInput i, bool seller) => [
+    for (var n = 0; n < i.biaya.length; n++)
+      if (i.biaya[n].seller == seller)
+        CustomFee(
+          id: 'massal_$n',
+          name: i.biaya[n].nama,
+          seller: seller,
+          pct: i.biaya[n].persen,
+          value: i.biaya[n].nilai,
+          cap: i.biaya[n].cap,
+        ),
+  ];
+
+  @override
+  BulkCalc hitung(BulkInput i) {
+    final p = i.program;
+    cekProgram(p, awalan: const ['spaylater_']);
+    if (p.contains('promo_xtra') && p.contains('promo_xtra_plus')) {
+      throw BulkError('promo_xtra dan promo_xtra_plus tidak bisa dipakai bersamaan.');
+    }
+    final cat = _db.categories[cariKategori(i.kategori, id: i.idKategori)];
+    final warn = <String>[];
+
+    final mall = i.status == 'mall';
+    final star = i.status == 'star';
+    final promoOn = p.contains('promo_iklan');
+    final goOn = promoOn || p.contains('gratis_ongkir'); // sama dgn kalkulator satuan
+    // Ukuran khusus otomatis dari berat (>= 5 kg, kebijakan Gratis Ongkir XTRA).
+    final khusus = i.berat != null && i.berat! >= 5000;
+    if (goOn && i.berat == null) {
+      warn.add('berat kosong: dianggap ukuran biasa untuk Gratis Ongkir XTRA.');
+    }
+
+    final opts = <KalkOpt>{
+      if (p.contains('promo_xtra')) KalkOpt.promoXtra,
+      if (p.contains('promo_xtra_plus')) KalkOpt.promoXtraPlus,
+      if (p.contains('live_xtra')) KalkOpt.live,
+      if (p.contains('video_xtra')) KalkOpt.video,
+      if (p.contains('preorder')) KalkOpt.preOrder,
+      if (p.contains('asuransi')) KalkOpt.asuransi,
+      if (p.contains('hemat_ongkir')) KalkOpt.hemat,
+    };
+
+    // Pre-order aktif tapi jenis produk termasuk pengecualian (tab "pre-order"): tidak dipotong.
+    // Barisnya tetap muncul di rincian dengan nominal Rp0; peringatan ini menjelaskan alasannya.
+    if (opts.contains(KalkOpt.preOrder) && cat.preOrderKecuali) {
+      warn.add(
+        'Pre-order aktif, tapi kategori "${cat.name}" dikecualikan dari biaya pre-order Shopee '
+        '(tidak dipotong).',
+      );
+    }
+
+    // SPayLater: satu tenor saja (spaylater_<bulan>), hanya tenor yang ada di data tarif.
+    final tenors = _db.opt.spayLater;
+    final urut = tenors.keys.toList()..sort();
+    var tenor = urut.isEmpty ? 3 : urut.first;
+    final sp = [
+      for (final k in p)
+        if (k.startsWith('spaylater_')) k,
+    ];
+    if (sp.length > 1) {
+      throw BulkError('pilih satu tenor SPayLater saja (${sp.join(', ')}).');
+    }
+    if (sp.isNotEmpty) {
+      final t = int.tryParse(sp.first.substring('spaylater_'.length));
+      if (t == null) {
+        throw BulkError(
+          'tenor SPayLater "${sp.first}" tidak dikenal. '
+          'Tersedia: ${urut.map((x) => 'spaylater_$x').join(', ')}.',
+        );
+      }
+      if (tenors.containsKey(t)) {
+        tenor = t;
+        opts.add(KalkOpt.spayLater);
+      } else if (urut.isEmpty) {
+        warn.add('SPayLater tidak ada di data tarif (diabaikan).');
+      } else {
+        warn.add(
+          'SPayLater $t bulan tidak ada di data tarif (diabaikan). '
+          'Tersedia: ${urut.join(', ')} bulan.',
+        );
+      }
+    }
+
+    final reduced =
+        opts.contains(KalkOpt.promoXtra) || opts.contains(KalkOpt.promoXtraPlus);
+    for (final o in opts) {
+      if (_db.opt.rate(o, tenor: tenor, reducedVideo: reduced) == null) {
+        warn.add('${o.title} tidak ada di data tarif (diabaikan).');
+      }
+    }
+    final pph = p.contains('pph22');
+    if (pph && _db.opt.pph22 == null) {
+      warn.add('PPh 22 tidak ada di data tarif (diabaikan).');
+    }
+    if (goOn) {
+      final go = khusus ? cat.goKhusus : cat.goBiasa;
+      final pr = _db.promo[cat.code];
+      final pRate = pr == null ? null : (khusus ? pr.khusus : pr.biasa);
+      if (!(promoOn && pRate != null) && go == null) {
+        warn.add('Gratis Ongkir XTRA tidak tersedia untuk kategori ini (diabaikan).');
+      }
+    }
+    if (mall && cat.adminMall == null) {
+      warn.add('Kategori ini tidak punya tarif Mall; dipakai tarif Non-Star.');
+    }
+
+    final cfg = _Cfg(
+      platform: _biaya(i, false),
+      seller: _biaya(i, true),
+      cat: cat,
+      procRate: _db.opt.proses,
+      affPct: i.aff ?? 0,
+      mall: mall,
+      star: star,
+      khusus: khusus,
+      goOn: goOn,
+      promoOn: promoOn,
+      opts: opts,
+      tenor: tenor,
+      pph: pph,
+    );
+
+    final sell = i.sell, modal = i.modal, extra = i.extra;
+    final seller = _sellerLines(sell, cfg);
+    final net = max(sell - _sumFees(seller), 0.0);
+    final lines = [...seller, ..._computeFees(net, cfg)];
+    final profit = _profitAt(sell, modal, extra, cfg);
+    return BulkCalc(
+      kategori: _label(cat),
+      sell: sell,
+      modal: modal,
+      extra: extra,
+      laba: profit,
+      rincian: [
+        for (final l in lines)
+          (label: l.label, amount: l.amount, grup: l.group, note: l.note),
+      ],
+      peringatan: warn,
+    );
+  }
+}

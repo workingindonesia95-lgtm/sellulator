@@ -72,8 +72,9 @@ const List<Marketplace> kMarketplaces = [
   ),
 ];
 
-/// Menu alat bantu (bukan marketplace). Logo: assets/marketplace/ads.png
-/// dan compare.png (kalau belum ada, otomatis pakai ikon bawaan).
+/// Menu alat bantu (bukan marketplace). Logo: assets/marketplace/ads.png,
+/// compare.png. Logo retur, voucher, berat_volum & setting ada di assets/images/
+/// (kalau belum ada, otomatis pakai ikon bawaan).
 const List<Marketplace> kTools = [
   Marketplace(
     id: 'ads',
@@ -92,11 +93,35 @@ const List<Marketplace> kTools = [
     assetPath: 'assets/marketplace/compare.png',
   ),
   Marketplace(
+    id: 'retur',
+    name: 'Retur',
+    tagline: 'Dampak retur ke laba',
+    color: Color(0xFFE5484D),
+    fallbackIcon: Icons.assignment_return_rounded,
+    assetPath: 'assets/images/retur.png',
+  ),
+  Marketplace(
+    id: 'voucher',
+    name: 'Voucher',
+    tagline: 'Simulasi laba dengan voucher',
+    color: Color(0xFF0E9F9A),
+    fallbackIcon: Icons.local_offer_rounded,
+    assetPath: 'assets/images/voucher.png',
+  ),
+  Marketplace(
+    id: 'berat_volum',
+    name: 'Berat Volum',
+    tagline: 'Berat volumetrik & ongkir',
+    color: Color(0xFF2F80ED),
+    fallbackIcon: Icons.view_in_ar_rounded,
+    assetPath: 'assets/images/berat_volum.png',
+  ),
+  Marketplace(
     id: 'settings',
     name: 'Pengaturan',
     tagline: 'Akun, tampilan & update',
     color: Color(0xFF8E8E93),
     fallbackIcon: Icons.settings_rounded,
-    assetPath: 'assets/marketplace/settings.png',
+    assetPath: 'assets/images/setting.png',
   ),
 ];

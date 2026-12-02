@@ -3,8 +3,10 @@ import 'dart:math' as math;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import '../app/license.dart';
 import '../app/settings.dart';
 import '../app/update.dart';
+import 'licenses_screen.dart';
 
 /// Membuka Pengaturan sebagai popup bergaya iOS.
 /// [anchor] diisi (posisi ikon roda gigi) → popover menempel di ikon tersebut;
@@ -277,46 +279,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
     onChanged: onChanged,
   );
 
-  // ---------------- dialog input (gaya iOS) ----------------
-  Future<void> _editText({
-    required String title,
-    required String initial,
-    required String hint,
-    required void Function(String) onSave,
-    TextInputType? keyboard,
-  }) async {
-    final c = TextEditingController(text: initial);
-    final ok = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text(title),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: CupertinoTextField(
-            controller: c,
-            placeholder: hint,
-            autofocus: true,
-            keyboardType: keyboard,
-            onSubmitted: (_) => Navigator.pop(ctx, true),
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Batal'),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Simpan'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) _st.update(() => onSave(c.text.trim()));
-    c.dispose();
-  }
-
   Future<void> _alert(String title, String msg, {String ok = 'OK'}) =>
       showCupertinoDialog<void>(
         context: context,
@@ -336,17 +298,39 @@ class _SettingsPanelState extends State<SettingsPanel> {
         ),
       );
 
-  // ---------------- akun ----------------
+  // ---------------- kartu pemilik lisensi ----------------
   Widget _profileCard() {
-    final name = _st.userName.isEmpty ? 'Pengguna Sellulator' : _st.userName;
-    final initials = _st.userName.trim().isEmpty
-        ? 'S'
-        : _st.userName
-              .trim()
-              .split(RegExp(r'\s+'))
-              .take(2)
-              .map((e) => e[0].toUpperCase())
-              .join();
+    final lic = LicenseService.instance;
+    final name = lic.ownerName.trim().isNotEmpty
+        ? lic.ownerName.trim()
+        : (_st.userName.trim().isNotEmpty
+              ? _st.userName.trim()
+              : 'Pengguna Sellulator');
+    final initials = name
+        .split(RegExp(r'\s+'))
+        .where((e) => e.isNotEmpty)
+        .take(2)
+        .map((e) => e[0].toUpperCase())
+        .join();
+    // Status mengikuti keadaan lisensi sebenarnya, bukan sekadar kLicenseRequired.
+    final devMode = !kLicenseRequired;
+    final active = kLicenseRequired && lic.hasSavedCode;
+    final String statusText = devMode
+        ? 'Mode pengembangan'
+        : (active ? 'Lisensi aktif' : 'Belum diaktifkan');
+    final IconData statusIcon = active
+        ? CupertinoIcons.checkmark_seal_fill
+        : (devMode
+              ? CupertinoIcons.hammer_fill
+              : CupertinoIcons.exclamationmark_circle_fill);
+    final Color pillFg = active
+        ? (_dark ? const Color(0xFF30D158) : const Color(0xFF248A3D))
+        : (devMode
+              ? (_dark ? const Color(0xFFFF9F0A) : const Color(0xFFC93400))
+              : (_dark ? const Color(0xFFFF453A) : const Color(0xFFD70015)));
+    final Color pillBg = active
+        ? const Color(0x2434C759)
+        : (devMode ? const Color(0x24FF9500) : const Color(0x24FF3B30));
     return Container(
       margin: const EdgeInsets.only(bottom: 22),
       padding: const EdgeInsets.all(16),
@@ -360,8 +344,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
             width: 56,
             height: 56,
             alignment: Alignment.center,
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
                 colors: [Color(0xFF021A5C), Color(0xFF0A4BD8)],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
@@ -384,16 +368,46 @@ class _SettingsPanelState extends State<SettingsPanel> {
               children: [
                 Text(
                   name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                     letterSpacing: -0.3,
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  _st.shopName.isEmpty ? 'Nama toko belum diisi' : _st.shopName,
-                  style: TextStyle(fontSize: 13.5, color: _sub),
+                if (lic.ownerWa.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    lic.ownerWa,
+                    style: TextStyle(fontSize: 13.5, color: _sub),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: pillBg,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(statusIcon, size: 13, color: pillFg),
+                      const SizedBox(width: 5),
+                      Text(
+                        statusText,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: pillFg,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -546,48 +560,20 @@ class _SettingsPanelState extends State<SettingsPanel> {
               children: [
               _profileCard(),
 
-              _group('Akun', [
+              _group('Lisensi', [
                 _row(
-                  icon: CupertinoIcons.person_fill,
+                  icon: CupertinoIcons.number,
+                  iconBg: const Color(0xFF5856D6),
+                  title: 'Kode lisensi',
+                  value: LicenseService.instance.maskedCode,
+                ),
+                _row(
+                  icon: CupertinoIcons.desktopcomputer,
                   iconBg: const Color(0xFF007AFF),
-                  title: 'Nama',
-                  value: _st.userName.isEmpty ? 'Belum diisi' : _st.userName,
-                  chevron: true,
-                  onTap: () => _editText(
-                    title: 'Nama',
-                    initial: _st.userName,
-                    hint: 'Nama kamu',
-                    onSave: (v) => _st.userName = v,
-                  ),
+                  title: 'PC terdaftar',
+                  value: LicenseService.instance.deviceName,
                 ),
-                _row(
-                  icon: CupertinoIcons.bag_fill,
-                  iconBg: const Color(0xFFFF9500),
-                  title: 'Nama toko',
-                  value: _st.shopName.isEmpty ? 'Belum diisi' : _st.shopName,
-                  chevron: true,
-                  onTap: () => _editText(
-                    title: 'Nama toko',
-                    initial: _st.shopName,
-                    hint: 'Nama toko / brand',
-                    onSave: (v) => _st.shopName = v,
-                  ),
-                ),
-                _row(
-                  icon: CupertinoIcons.mail_solid,
-                  iconBg: const Color(0xFF34C759),
-                  title: 'Email',
-                  value: _st.email.isEmpty ? 'Belum diisi' : _st.email,
-                  chevron: true,
-                  onTap: () => _editText(
-                    title: 'Email',
-                    initial: _st.email,
-                    hint: 'nama@email.com',
-                    keyboard: TextInputType.emailAddress,
-                    onSave: (v) => _st.email = v,
-                  ),
-                ),
-              ], footer: 'Data akun hanya tersimpan di perangkat ini.'),
+              ], footer: 'Satu kode lisensi berlaku untuk 1 PC dan 1 HP. Untuk pindah perangkat, hubungi penjual.'),
 
               _group('Tampilan', [
                 _row(
@@ -657,21 +643,9 @@ class _SettingsPanelState extends State<SettingsPanel> {
                 _row(
                   icon: CupertinoIcons.doc_text_fill,
                   iconBg: const Color(0xFFAF52DE),
-                  title: 'Lisensi sumber terbuka',
+                  title: 'Lisensi pihak ketiga',
                   chevron: true,
-                  onTap: () => showLicensePage(
-                    context: context,
-                    applicationName: 'Sellulator',
-                    applicationVersion: '$kAppVersion ($kAppBuild)',
-                    applicationIcon: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Image.asset(
-                        'assets/images/logo.png',
-                        width: 56,
-                        height: 56,
-                      ),
-                    ),
-                  ),
+                  onTap: () => showLicensesPopup(context),
                 ),
               ]),
 
@@ -689,8 +663,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
                         content: const Padding(
                           padding: EdgeInsets.only(top: 8),
                           child: Text(
-                            'Akun, tema, latar, dan sumber update kembali ke '
-                            'bawaan. Data kalkulator tidak dihapus.',
+                            'Tema, latar, dan sumber update kembali ke bawaan. '
+                            'Lisensi dan data kalkulator tidak dihapus.',
                           ),
                         ),
                         actions: [

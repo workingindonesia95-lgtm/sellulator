@@ -12,7 +12,8 @@ import 'package:flutter/gestures.dart'
     show
         LongPressGestureRecognizer,
         LongPressMoveUpdateDetails,
-        LongPressStartDetails;
+        LongPressStartDetails,
+        PointerHoverEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
@@ -98,6 +99,14 @@ Color _iosRed(BuildContext c) => omniIsDark(c)
 Color _iosOrange(BuildContext c) => omniIsDark(c)
     ? const Color(0xFFFF9F0A)
     : const Color(0xFFFF9500);
+
+// v-BarNetral-AdsRoas (permintaan user): bar "bawa pulang vs untuk iklan" dibuat
+// netral (dua tingkat abu-abu), tidak lagi hijau-oranye / warna brand, di semua
+// marketplace. Warna ini juga dipakai titik legenda & angka di bawah bar.
+Color _barHome(BuildContext c) => omniIsDark(c)
+    ? const Color(0xFFD1D1D6)
+    : const Color(0xFF48484A);
+Color _barAds(BuildContext c) => const Color(0xFF8E8E93);
 
 // v-MiniToggle-AdsRoas: opsi untuk kontrol segmen mini (ringkas).
 class _MiniOpt<T> {
@@ -270,6 +279,8 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
   bool _isFormatting = false;
   // Tooltip bantuan Ketik/Geser (popover ala iOS).
   OverlayEntry? _tipEntry;
+  // v-TipBar-AdsRoas: sisi bar yang sedang ditunjuk mouse (0 = tidak ada, 1 = bawa pulang, 2 = budget iklan).
+  int _barTipSide = 0;
   // v-HoverTip-AdsRoas: tooltip muncul saat kursor menyentuh ikon (jeda
   // singkat), hilang saat kursor menjauh atau diklik. Di layar sentuh, ketuk
   // membukanya ("sticky") dan ketuk di mana saja menutupnya.
@@ -926,11 +937,6 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
     final Widget card = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        header,
-        SizedBox(height: sp(landscape ? 8 : 10)),
-        heroCard,
-        SizedBox(height: gap),
-
         // Data otomatis: daftar Modal / Harga Jual / Biaya Admin / Profit
         _statStrip(
             context,
@@ -951,6 +957,11 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
               else
                 null,
             ]),
+        SizedBox(height: gap),
+
+        header,
+        SizedBox(height: sp(landscape ? 8 : 10)),
+        heroCard,
 
         if (dataSiap) ...[
           SizedBox(height: gap),
@@ -1082,9 +1093,9 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
           EdgeInsets.all(_isDesktop(context) ? _sp(context, 16) : 16),
       decoration: BoxDecoration(
         color: omniElevated(context),
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(20),
         border: Border.all(
-            color: omniStroke(context).withValues(alpha: 0.35), width: 0.5),
+            color: omniStroke(context).withValues(alpha: 0.30), width: 0.5),
         boxShadow: [
           BoxShadow(
             color: omniStroke(context).withValues(alpha: 0.20),
@@ -1246,71 +1257,171 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
   // v-MiniToggle-AdsRoas: kontrol segmen kecil berbentuk pil. Segmen aktif
   // terisi abu-abu; kalau punya ikon, hanya segmen aktif yang menampilkan
   // teks, jadi lebarnya jauh lebih ramping dari segmented control iOS biasa.
+  // v-iOSSegmen-AdsRoas: segmented control gaya iOS modern. Latar abu "fill"
+  // sistem iOS, thumb putih (mode gelap: abu tua) yang MELUNCUR ke pilihan
+  // aktif dengan animasi halus. Toggle ber-ikon (Ketik/Geser) lebar tiap
+  // segmennya berbeda, jadi thumb-nya dipasang per segmen (memudar).
   Widget _miniToggle<T>(BuildContext context,
       {required T value,
       required List<_MiniOpt<T>> options,
       required ValueChanged<T> onChanged}) {
     final bool dark = omniIsDark(context);
-    return Container(
-      padding: const EdgeInsets.all(2),
-      decoration: BoxDecoration(
-        color: omniStroke(context).withValues(alpha: dark ? 0.40 : 0.28),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
+    final Color trackFill = const Color(0xFF767680)
+        .withValues(alpha: dark ? 0.32 : 0.14);
+    final bool slide =
+        options.length > 1 && options.every((_MiniOpt<T> o) => o.icon == null);
+    final int idx = options.indexWhere((_MiniOpt<T> o) => o.value == value);
+    final Widget body;
+    if (slide) {
+      final double ax =
+          -1 + 2 * (idx < 0 ? 0 : idx) / (options.length - 1);
+      body = IntrinsicWidth(
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: AnimatedAlign(
+                alignment: Alignment(ax, 0),
+                duration: const Duration(milliseconds: 240),
+                curve: Curves.easeOutCubic,
+                child: FractionallySizedBox(
+                  widthFactor: 1 / options.length,
+                  heightFactor: 1,
+                  child: _segThumb(context),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                for (final _MiniOpt<T> o in options)
+                  Expanded(
+                    child: _miniSegment<T>(
+                        context, o, o.value == value, onChanged,
+                        plain: true),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    } else {
+      body = Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           for (final _MiniOpt<T> o in options)
             _miniSegment<T>(context, o, o.value == value, onChanged),
+        ],
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: trackFill,
+        borderRadius: BorderRadius.circular(_sp(context, 10)),
+      ),
+      child: body,
+    );
+  }
+
+  // Thumb putih segmented control iOS (bayangan berlapis tipis).
+  Widget _segThumb(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: omniIsDark(context)
+            ? const Color(0xFF636366)
+            : CupertinoColors.white,
+        borderRadius: BorderRadius.circular(_sp(context, 8)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x1F000000),
+            blurRadius: 8,
+            offset: Offset(0, 3),
+          ),
+          BoxShadow(
+            color: Color(0x0A000000),
+            blurRadius: 1,
+            offset: Offset(0, 3),
+          ),
         ],
       ),
     );
   }
 
   Widget _miniSegment<T>(BuildContext context, _MiniOpt<T> o, bool on,
-      ValueChanged<T> onChanged) {
+      ValueChanged<T> onChanged,
+      {bool plain = false}) {
     final bool showLabel = o.label != null && (on || o.icon == null);
     final Color fg = on ? omniText(context) : omniMuted(context);
+    void tap() {
+      if (on) return;
+      HapticFeedback.selectionClick();
+      onChanged(o.value);
+    }
+
+    // Mode meluncur: thumb digambar di belakang, segmen hanya teks.
+    if (plain) {
+      return Semantics(
+        button: true,
+        selected: on,
+        label: o.label,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: tap,
+          child: Container(
+            height: _sp(context, 28),
+            alignment: Alignment.center,
+            padding: EdgeInsets.symmetric(horizontal: _sp(context, 12)),
+            child: OmniText(
+              o.label ?? '',
+              maxLines: 1,
+              style: TextStyle(
+                  fontSize: _fs(context, 12.5),
+                  fontWeight: on ? FontWeight.w600 : FontWeight.w500,
+                  color: fg),
+            ),
+          ),
+        ),
+      );
+    }
+
     return Semantics(
       button: true,
       selected: on,
       label: o.label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () {
-          if (on) return;
-          HapticFeedback.selectionClick();
-          onChanged(o.value);
-        },
+        onTap: tap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOut,
-          height: _sp(context, 26),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          height: _sp(context, 28),
           alignment: Alignment.center,
           padding: EdgeInsets.symmetric(
-              horizontal: _sp(context, o.icon != null && !showLabel ? 8 : 10)),
+              horizontal: _sp(context, o.icon != null && !showLabel ? 9 : 12)),
           decoration: BoxDecoration(
-            // v-iOSThumb-AdsRoas: segmen aktif = "thumb" putih (mode gelap:
-            // abu tua) dengan bayangan tipis, persis segmented control iOS.
             color: on
                 ? (omniIsDark(context)
                     ? const Color(0xFF636366)
                     : CupertinoColors.white)
                 : const Color(0x00000000),
-            borderRadius: BorderRadius.circular(999),
+            borderRadius: BorderRadius.circular(_sp(context, 8)),
             boxShadow: on
-                ? [
+                ? const [
                     BoxShadow(
-                      color: const Color(0xFF000000).withValues(alpha: 0.14),
-                      blurRadius: 4,
-                      offset: const Offset(0, 1.5),
+                      color: Color(0x1F000000),
+                      blurRadius: 8,
+                      offset: Offset(0, 3),
+                    ),
+                    BoxShadow(
+                      color: Color(0x0A000000),
+                      blurRadius: 1,
+                      offset: Offset(0, 3),
                     ),
                   ]
                 : null,
           ),
           child: AnimatedSize(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOut,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
             alignment: Alignment.center,
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -1324,7 +1435,7 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
                     o.label!,
                     maxLines: 1,
                     style: TextStyle(
-                        fontSize: _fs(context, 11.5),
+                        fontSize: _fs(context, 12.5),
                         fontWeight: FontWeight.w600,
                         color: fg),
                   ),
@@ -1427,6 +1538,82 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
     _tipEntry = null;
     _tipOwner = null;
     _tipSticky = false;
+    _barTipSide = 0;
+  }
+
+  // v-TipBar-AdsRoas (permintaan user): mouse menyentuh bagian kiri bar -> tooltip
+  // "Profit bawa pulang"; bagian kanan -> tooltip "Budget iklan". Batas kiri/kanan
+  // = posisi kursor putih. Tidak mengganggu ketuk/geser di bar.
+  void _hoverBar(BuildContext ctx, double dx, double frac) {
+    if (_tipEntry != null && _tipSticky) return;
+    final RenderObject? ro = ctx.findRenderObject();
+    if (ro is! RenderBox || !ro.attached) return;
+    final double w = ro.size.width;
+    const double inset = 14;
+    final double thumbX =
+        inset + frac.clamp(0.0, 1.0).toDouble() * math.max(0.0, w - 2 * inset);
+    final int side = dx < thumbX ? 1 : 2;
+    if (_barTipSide == side) return;
+    _hideModeTip();
+    _barTipSide = side;
+    _tipTimer = Timer(const Duration(milliseconds: 140), () {
+      if (!mounted || !ctx.mounted || _barTipSide != side) return;
+      final RenderObject? r = ctx.findRenderObject();
+      if (r is! RenderBox || !r.attached) return;
+      final Offset o = r.localToGlobal(Offset.zero);
+      final double ww = r.size.width;
+      final double tx = inset +
+          frac.clamp(0.0, 1.0).toDouble() * math.max(0.0, ww - 2 * inset);
+      final Rect rect = side == 1
+          ? Rect.fromLTWH(o.dx, o.dy, tx, r.size.height)
+          : Rect.fromLTWH(o.dx + tx, o.dy, math.max(0.0, ww - tx), r.size.height);
+      _presentTip(ctx, _barTipContent(ctx, side == 1, frac), 170,
+          sticky: false, anchorRect: rect);
+      _barTipSide = side;
+    });
+  }
+
+  void _exitBar(BuildContext ctx) {
+    _tipTimer?.cancel();
+    _barTipSide = 0;
+    if (identical(_tipOwner, ctx) && !_tipSticky) _hideModeTip();
+  }
+
+  Widget _barTipContent(BuildContext anchor, bool home, double homeFrac) {
+    final Color txt = omniText(anchor);
+    final Color muted = omniMuted(anchor);
+    final int homePct = (homeFrac * 100).round();
+    final String judul = home ? 'Profit bawa pulang' : 'Budget iklan';
+    final String isi = home
+        ? 'Bagian profit per order yang masuk kantongmu setelah modal, biaya platform, dan iklan. '
+            'Makin besar bagian ini, makin kecil jatah iklan, jadi iklan harus lebih efisien (ROAS yang dibutuhkan naik).'
+        : 'Jatah maksimal biaya iklan per order, diambil dari profit sebelum iklan. '
+            'Selama biaya iklan nyata tidak melebihi jatah ini, profit bawa pulang tetap aman. '
+            'Kalau melebihi, profit bawa pulang ikut berkurang.';
+    final String kini = home
+        ? 'Sekarang: $homePct% dari profit.'
+        : 'Sekarang: ${100 - homePct}% dari profit.';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        OmniText(judul,
+            style: TextStyle(
+                fontSize: _fs(anchor, 12),
+                fontWeight: FontWeight.w800,
+                color: txt)),
+        const SizedBox(height: 3),
+        OmniText(isi,
+            style: TextStyle(
+                fontSize: _fs(anchor, 10.5), height: 1.25, color: muted)),
+        const SizedBox(height: 6),
+        OmniText(kini,
+            style: TextStyle(
+                fontSize: _fs(anchor, 10.5),
+                fontWeight: FontWeight.w700,
+                color: txt)),
+      ],
+    );
   }
 
   Widget _modeTipContent(BuildContext anchor) {
@@ -1494,15 +1681,15 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
   // pointer & tanpa penghalang layar. Mode sticky (sentuh): ketuk di mana
   // saja menutup, dan hilang sendiri setelah beberapa detik.
   void _presentTip(BuildContext anchor, Widget content, double estH,
-      {required bool sticky}) {
+      {required bool sticky, Rect? anchorRect}) {
     _hideModeTip();
     final RenderObject? ro = anchor.findRenderObject();
     if (ro is! RenderBox || !ro.attached) return;
     final OverlayState? overlay = Overlay.maybeOf(anchor, rootOverlay: true);
     if (overlay == null) return;
 
-    final Offset pos = ro.localToGlobal(Offset.zero);
-    final Size size = ro.size;
+    final Offset pos = anchorRect?.topLeft ?? ro.localToGlobal(Offset.zero);
+    final Size size = anchorRect?.size ?? ro.size;
     final MediaQueryData mq = MediaQuery.of(anchor);
     final Size screen = mq.size;
     final double bubbleW = math.min(236.0, screen.width - 24);
@@ -1645,7 +1832,14 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
     Widget? trailing,
     Widget? footer,
     Color? activeColor,
+    // v-SliderGabung: bila diisi, slider digambar sebagai SATU bar kapsul
+    // (hijau = bawa pulang, brand = untuk iklan) dengan kursor tepat di batas
+    // keduanya. [splitFrac] = bagian bawa pulang (0..1); [fracToValue]
+    // mengubah posisi geser (0..1) kembali menjadi nilai slider.
+    double? splitFrac,
+    double Function(double)? fracToValue,
   }) {
+    final bool merged = splitFrac != null && fracToValue != null;
     final int divisions = ((max - min) / step).round();
     final double v = value.clamp(min, max).toDouble();
     // Tanpa kotak/border sendiri: blok ini menempel langsung di dalam kartu
@@ -1703,20 +1897,34 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
         // menggeser halaman. Sekarang memakai pola yang sama dengan slider
         // Target Margin di Smart Pricing (tahan ~0,25 detik -> terkunci ->
         // geser = ubah nilai). Platform lain tetap CupertinoSlider biasa.
-        MouseRegion(
+        Builder(
+          builder: (BuildContext sctx) => MouseRegion(
           cursor: SystemMouseCursors.click,
+          onHover: merged
+              ? (PointerHoverEvent e) =>
+                  _hoverBar(sctx, e.localPosition.dx, splitFrac)
+              : null,
+          onExit: merged ? (_) => _exitBar(sctx) : null,
           // v-AksenWarna: track slider ikut warna aksen pilihan user.
           child: ValueListenableBuilder<String>(
             valueListenable: OmniAccentController.accent,
-            builder: (BuildContext c, String _, Widget? __) => _HoldLockSlider(
-              value: v,
-              min: min,
-              max: max,
-              divisions: divisions < 1 ? null : divisions,
-              activeColor: OmniAccentController.tint(omniIsDark(c)),
-              onChanged: onChanged,
-            ),
+            builder: (BuildContext c, String _, Widget? __) {
+              final List<List<Color>>? g = merged ? _splitGrads(c) : null;
+              return _HoldLockSlider(
+                value: v,
+                min: min,
+                max: max,
+                divisions: divisions < 1 ? null : divisions,
+                activeColor: OmniAccentController.tint(omniIsDark(c)),
+                onChanged: onChanged,
+                splitFrac: g == null ? null : splitFrac,
+                homeGrad: g?[0],
+                adsGrad: g?[1],
+                fracToValue: g == null ? null : fracToValue,
+              );
+            },
           ),
+        ),
         ),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1730,28 +1938,17 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
           ],
         ),
         if (footer != null) ...[
-          SizedBox(height: _sp(context, 14)),
-          _hairline(context),
-          SizedBox(height: _sp(context, 14)),
+          if (merged)
+            SizedBox(height: _sp(context, 10))
+          else ...[
+            SizedBox(height: _sp(context, 14)),
+            _hairline(context),
+            SizedBox(height: _sp(context, 14)),
+          ],
           footer,
         ],
       ],
     );
-  }
-
-  // v-GradienBrand-AdsRoas: brand merah-oranye (mis. Shopee) digeser sedikit
-  // ke oranye supaya tidak terbaca "merah = rugi"; warna non-merah (biru,
-  // hijau, dst) hanya diterangkan. amount 0..1 = seberapa jauh digeser ke
-  // oranye, lightnessAdd = tambahan terang.
-  Color _nudgeHue(Color c, double amount, {double lightnessAdd = 0}) {
-    final HSLColor h = HSLColor.fromColor(c);
-    double hue = h.hue;
-    if (hue > 345) hue -= 360;
-    if (hue < 25) hue = hue + (30 - hue) * amount;
-    return h
-        .withHue(((hue % 360) + 360) % 360)
-        .withLightness((h.lightness + lightnessAdd).clamp(0.0, 0.85).toDouble())
-        .toColor();
   }
 
   // v-TooltipSplit-AdsRoas: isi popover penjelasan bar "bawa pulang vs iklan".
@@ -1830,26 +2027,29 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
   // v-ProfitSplit-AdsRoas: membagi profit bersih per order (sebelum iklan)
   // jadi dua bagian: "bawa pulang" (= target profit) dan "untuk iklan"
   // (= sisanya, jatah biaya iklan maksimal). Ikut berubah live saat digeser.
+  // v-SliderGabung: gradien kapsul (bawa pulang, untuk iklan) -- dipakai bar
+  // di slider gabungan.
+  List<List<Color>> _splitGrads(BuildContext context) {
+    final Color cHome = _barHome(context);
+    final Color cAds = _barAds(context);
+    return <List<Color>>[
+      <Color>[cHome, cHome],
+      <Color>[cAds, cAds],
+    ];
+  }
+
   Widget _profitSplit(
-      BuildContext context, double profitBersih, double targetProfit) {
+      BuildContext context, double profitBersih, double targetProfit,
+      {bool bar = true}) {
     final double total = profitBersih;
     final double home = targetProfit.clamp(0.0, total).toDouble();
     final double ads = (total - home).clamp(0.0, total).toDouble();
     final double homeFrac = total > 0 ? home / total : 0.0;
-    final Color cHome = _iosGreen(context);
-    // v-WarnaBrand-AdsRoas: bagian "untuk iklan" memakai warna brand marketplace
-    // (Shopee = oranye) yang dikirim dari kalkulator marketplace; bawa pulang tetap hijau.
-    // Sisi iklan: warna brand yang diterangkan + digeser ke oranye, dibuat
-    // gradien (lebih terang di kiri -> brand di kanan).
-    final Color cAds = _nudgeHue(widget.brandColor, 0.45);
-    final List<Color> adsGrad = [
-      _nudgeHue(widget.brandColor, 0.9, lightnessAdd: 0.12),
-      cAds,
-    ];
-    final List<Color> homeGrad = [
-      _nudgeHue(cHome, 0, lightnessAdd: 0.08),
-      cHome,
-    ];
+    // v-BarNetral-AdsRoas: dua tingkat abu-abu, sama untuk semua brand.
+    final Color cHome = _barHome(context);
+    final Color cAds = _barAds(context);
+    final List<Color> adsGrad = [cAds, cAds];
+    final List<Color> homeGrad = [cHome, cHome];
 
     Widget side({
       required String label,
@@ -1928,6 +2128,7 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (bar) ...[
         // v-BarKapsul-AdsRoas: dua kapsul terpisah celah kecil (gaya bar
         // penyimpanan iOS). Pakai Stack + AnimatedPositioned (bukan Row)
         // supaya saat lebar beranimasi / jendela di-resize tidak pernah
@@ -1972,6 +2173,7 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
           );
         }),
         SizedBox(height: _sp(context, 8)),
+        ],
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -2037,17 +2239,23 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
     const Color tone = _kIosGray;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => setState(() {
-        _targetAuto = false;
-        _targetCtrl.text = label.replaceAll('%', '');
-      }),
-      child: Container(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() {
+          _targetAuto = false;
+          _targetCtrl.text = label.replaceAll('%', '');
+        });
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
         padding: EdgeInsets.symmetric(
-            horizontal: _sp(context, 12), vertical: _sp(context, 6)),
+            horizontal: _sp(context, 13), vertical: _sp(context, 7)),
         decoration: BoxDecoration(
           color: active
               ? tone
-              : omniStroke(context).withValues(alpha: 0.18),
+              : const Color(0xFF767680).withValues(
+                  alpha: omniIsDark(context) ? 0.32 : 0.14),
           borderRadius: BorderRadius.circular(999),
         ),
         child: OmniText(
@@ -2222,11 +2430,20 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
                 ? 'Maks ${Format.idr(sMax)}'
                 : 'Maks ${sMax == sMax.roundToDouble() ? sMax.round() : sMax}%',
             onChanged: _setTargetFromSlider,
+            splitFrac: profitBersih > 0
+                ? _targetProfitRp(price).clamp(0.0, profitBersih).toDouble() /
+                    profitBersih
+                : 0.0,
+            fracToValue: (double p) {
+              final double rp = p * profitBersih;
+              return _targetIsRp ? rp : (price > 0 ? rp / price * 100 : 0.0);
+            },
             trailing: unitToggle,
             // Slider target = profit bawa pulang -> track aktif hijau, senada bar.
             activeColor: _iosGreen(context),
             // Nilai antara profit bawa pulang vs profit untuk iklan.
-            footer: _profitSplit(context, profitBersih, _targetProfitRp(price)),
+            footer: _profitSplit(context, profitBersih, _targetProfitRp(price),
+                bar: false),
           )
         else
           CupertinoTextField(
@@ -2333,13 +2550,16 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
         HapticFeedback.selectionClick();
         _setRoasGoal(v);
       },
-      child: Container(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
         padding: EdgeInsets.symmetric(
-            horizontal: _sp(context, 12), vertical: _sp(context, 6)),
+            horizontal: _sp(context, 13), vertical: _sp(context, 7)),
         decoration: BoxDecoration(
           color: active
               ? _kIosGray
-              : omniStroke(context).withValues(alpha: 0.18),
+              : const Color(0xFF767680).withValues(
+                  alpha: omniIsDark(context) ? 0.32 : 0.14),
           borderRadius: BorderRadius.circular(999),
         ),
         child: OmniText(
@@ -2401,7 +2621,11 @@ class _AdsRoasPanelState extends State<AdsRoasPanel> {
             maxLabel: '${_fmtX(maxV)}x',
             onChanged: _setRoasGoal,
             activeColor: _iosGreen(context),
-            footer: _profitSplit(context, profitBersih, tp),
+            splitFrac: (tp / profitBersih).clamp(0.0, 1.0).toDouble(),
+            // goal = harga / ((1 - bagian bawa pulang) * profit bersih)
+            fracToValue: (double p) =>
+                p >= 0.9999 ? maxV : price / ((1 - p) * profitBersih),
+            footer: _profitSplit(context, profitBersih, tp, bar: false),
           )
         else ...[
           CupertinoTextField(
@@ -2939,6 +3163,87 @@ class _BubblePainter extends CustomPainter {
       old.shadow != shadow;
 }
 
+/// v-SliderGabung: bar kapsul tunggal pengganti slider + bar profit terpisah.
+/// Kiri = profit bawa pulang (hijau), kanan = profit untuk iklan (warna brand),
+/// kursor putih bulat duduk di batas keduanya. Hanya gambar; gestur ditangani
+/// [_HoldLockSlider].
+class _SplitTrack extends StatelessWidget {
+  final double frac;
+  final List<Color> homeGrad;
+  final List<Color> adsGrad;
+
+  const _SplitTrack({
+    required this.frac,
+    required this.homeGrad,
+    required this.adsGrad,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    const double boxH = 30, thumb = 28, bar = 12, gap = 3;
+    const double inset = thumb / 2;
+    return SizedBox(
+      height: boxH,
+      child: LayoutBuilder(builder: (BuildContext _, BoxConstraints c) {
+        final double w = c.maxWidth;
+        final double x = inset +
+            frac.clamp(0.0, 1.0).toDouble() * math.max(0.0, w - 2 * inset);
+        final double homeW = math.max(0.0, x - gap / 2);
+        final double adsW = math.max(0.0, w - x - gap / 2);
+        Widget cap(List<Color> cols) => DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: cols),
+                borderRadius: BorderRadius.circular(999),
+              ),
+            );
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              left: 0,
+              top: (boxH - bar) / 2,
+              width: homeW,
+              height: bar,
+              child: cap(homeGrad),
+            ),
+            Positioned(
+              right: 0,
+              top: (boxH - bar) / 2,
+              width: adsW,
+              height: bar,
+              child: cap(adsGrad),
+            ),
+            Positioned(
+              left: x - thumb / 2,
+              top: (boxH - thumb) / 2,
+              width: thumb,
+              height: thumb,
+              child: const DecoratedBox(
+                decoration: BoxDecoration(
+                  color: CupertinoColors.white,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Color(0x40000000),
+                      blurRadius: 6,
+                      offset: Offset(0, 2),
+                    ),
+                    BoxShadow(
+                      color: Color(0x14000000),
+                      blurRadius: 1,
+                      spreadRadius: 0.5,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+}
+
 /// v-HoldKunci-AdsRoas: slider yang aman di dalam PageView/scroll.
 ///
 /// Android: slider hanya tampilan (IgnorePointer). Gestur ditangani
@@ -2954,6 +3259,13 @@ class _HoldLockSlider extends StatefulWidget {
   final Color activeColor;
   final ValueChanged<double> onChanged;
 
+  // v-SliderGabung: mode bar gabungan (lihat _SplitTrack). Semuanya diisi
+  // bersamaan, atau semuanya null = CupertinoSlider biasa.
+  final double? splitFrac;
+  final List<Color>? homeGrad;
+  final List<Color>? adsGrad;
+  final double Function(double)? fracToValue;
+
   const _HoldLockSlider({
     required this.value,
     required this.min,
@@ -2961,6 +3273,10 @@ class _HoldLockSlider extends StatefulWidget {
     required this.divisions,
     required this.activeColor,
     required this.onChanged,
+    this.splitFrac,
+    this.homeGrad,
+    this.adsGrad,
+    this.fracToValue,
   });
 
   @override
@@ -2974,15 +3290,30 @@ class _HoldLockSliderState extends State<_HoldLockSlider> {
   bool _locked = false;
   double? _lastEmitted;
 
+  bool get _split =>
+      widget.splitFrac != null &&
+      widget.fracToValue != null &&
+      widget.homeGrad != null &&
+      widget.adsGrad != null;
+  // Bar gabungan memakai jari-jari kursor 14 di tiap sisi.
+  double get _inset => _split ? 14.0 : _kTrackInset;
+
   bool get _holdMode =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   double _valueAt(double dx, double width) {
-    final double extent = width - 2 * _kTrackInset;
+    final double extent = width - 2 * _inset;
     if (extent <= 0) return widget.min;
-    final double t = ((dx - _kTrackInset) / extent).clamp(0.0, 1.0).toDouble();
+    final double t = ((dx - _inset) / extent).clamp(0.0, 1.0).toDouble();
     final double range = widget.max - widget.min;
     final int? d = widget.divisions;
+    if (_split) {
+      // Posisi geser = bagian bawa pulang -> nilai slider, lalu snap ke step.
+      final double raw =
+          widget.fracToValue!(t).clamp(widget.min, widget.max).toDouble();
+      if (d == null || d < 1 || range <= 0) return raw;
+      return widget.min + ((raw - widget.min) / range * d).round() / d * range;
+    }
     // Snap ke kelipatan step, sama seperti CupertinoSlider dengan divisions.
     final double snapped = (d == null || d < 1) ? t : (t * d).round() / d;
     return widget.min + snapped * range;
@@ -3037,18 +3368,45 @@ class _HoldLockSliderState extends State<_HoldLockSlider> {
 
   @override
   Widget build(BuildContext context) {
-    final Widget slider = CupertinoSlider(
-      value: widget.value,
-      min: widget.min,
-      max: widget.max,
-      divisions: widget.divisions,
-      activeColor: widget.activeColor,
-      onChanged: (double nv) {
-        if (nv != widget.value) HapticFeedback.selectionClick();
-        widget.onChanged(nv);
-      },
-    );
-    if (!_holdMode) return slider;
+    final Widget slider = _split
+        ? _SplitTrack(
+            frac: widget.splitFrac!,
+            homeGrad: widget.homeGrad!,
+            adsGrad: widget.adsGrad!,
+          )
+        : CupertinoSlider(
+            value: widget.value,
+            min: widget.min,
+            max: widget.max,
+            divisions: widget.divisions,
+            activeColor: widget.activeColor,
+            onChanged: (double nv) {
+              if (nv != widget.value) HapticFeedback.selectionClick();
+              widget.onChanged(nv);
+            },
+          );
+    if (!_holdMode) {
+      if (!_split) return slider;
+      // Desktop / iOS: ketuk atau seret langsung di bar.
+      return LayoutBuilder(builder: (BuildContext context, BoxConstraints bc) {
+        final double w = bc.maxWidth;
+        void apply(double dx) {
+          final double nv = _valueAt(dx, w);
+          if (nv != widget.value) {
+            HapticFeedback.selectionClick();
+            widget.onChanged(nv);
+          }
+        }
+
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (TapDownDetails d) => apply(d.localPosition.dx),
+          onHorizontalDragUpdate: (DragUpdateDetails d) =>
+              apply(d.localPosition.dx),
+          child: slider,
+        );
+      });
+    }
 
     return LayoutBuilder(builder: (BuildContext context, BoxConstraints bc) {
       final double w = bc.maxWidth;

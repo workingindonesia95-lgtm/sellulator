@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:window_manager/window_manager.dart';
 
+import 'app/license.dart';
 import 'app/nav.dart';
 import 'app/settings.dart';
 import 'app/theme.dart';
@@ -14,11 +15,12 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AppSettings.instance.load();
 
-  // Jendela tanpa title bar bawaan Windows (diganti AppTitleBar), dibuka penuh.
+  // Jendela tanpa title bar bawaan Windows (diganti AppTitleBar), dibuka dalam
+  // ukuran kecil di tengah layar (pengguna bisa memperbesar / maximize sendiri).
   if (isDesktopApp) {
     await windowManager.ensureInitialized();
     const options = WindowOptions(
-      size: Size(1280, 800),
+      size: Size(1100, 700),
       minimumSize: Size(980, 640),
       center: true,
       title: 'Sellulator',
@@ -26,7 +28,6 @@ Future<void> main() async {
       backgroundColor: Colors.transparent,
     );
     await windowManager.waitUntilReadyToShow(options, () async {
-      await windowManager.maximize();
       await windowManager.show();
       await windowManager.focus();
     });
@@ -62,7 +63,8 @@ class SellulatorApp extends StatelessWidget {
           themeMode: st.themeMode,
           builder: (context, child) =>
               AppFrame(child: child ?? const SizedBox.shrink()),
-          home: const DashboardScreen(),
+          // Dashboard hanya tampil setelah lisensi terverifikasi.
+          home: const LicenseGate(child: DashboardScreen()),
         );
       },
     );

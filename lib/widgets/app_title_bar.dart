@@ -36,7 +36,8 @@ class AppFrame extends StatelessWidget {
   }
 }
 
-/// Title bar kustom: logo + nama di kiri (area geser jendela), lalu Pengaturan
+/// Title bar kustom: slot kiri (titleBarLeading, mis. panah kembali), area
+/// geser jendela, lalu Pengaturan
 /// dan kontrol jendela (minimize / maximize / tutup) sejajar di kanan.
 class AppTitleBar extends StatefulWidget {
   const AppTitleBar({super.key});
@@ -96,6 +97,12 @@ class _AppTitleBarState extends State<AppTitleBar> with WindowListener {
         ),
         child: Row(
           children: [
+            ValueListenableBuilder<Widget?>(
+              valueListenable: titleBarLeading,
+              builder: (_, w, __) => w == null
+                  ? const SizedBox.shrink()
+                  : Padding(padding: const EdgeInsets.only(right: 8), child: w),
+            ),
             Expanded(
               child: DragToMoveArea(
                 child: GestureDetector(
@@ -104,28 +111,15 @@ class _AppTitleBarState extends State<AppTitleBar> with WindowListener {
                   child: Container(
                     color: Colors.transparent,
                     alignment: Alignment.centerLeft,
-                    child: Row(
-                      children: [
-                        Image.asset(
-                          'assets/images/logo.png',
-                          width: 24,
-                          height: 24,
-                        ),
-                        const SizedBox(width: 10),
-                        const Text(
-                          'Sellulator',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                      ],
-                    ),
                   ),
                 ),
               ),
+            ),
+            ValueListenableBuilder<Widget?>(
+              valueListenable: titleBarExtra,
+              builder: (_, w, __) => w == null
+                  ? const SizedBox.shrink()
+                  : Padding(padding: const EdgeInsets.only(right: 4), child: w),
             ),
             _TBtn(
               key: _gearKey,
